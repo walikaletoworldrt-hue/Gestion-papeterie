@@ -129,3 +129,16 @@ export function saleLineDisplay(item: {
   }
   return { name: item.productName, quantity: String(item.quantity), unitPrice: item.unitPrice };
 }
+
+/** What was sold, on one line, for the sales list: "2 x Cahier, 1 Rame Papier A4, 1 x Impression". */
+export function summarizeSaleLines(
+  items: Array<{ productName: string; quantity: number; packLabel?: string | null; packCount?: number | null }>
+) {
+  return items
+    .map((item) =>
+      item.packLabel && item.packCount
+        ? `${item.packCount} ${item.packLabel} ${item.productName}`
+        : `${Number(item.quantity)} x ${item.productName}`
+    )
+    .join(", ");
+}

@@ -35,7 +35,7 @@ import {
   validateRepaymentAmount,
   type CreditTerms,
 } from "../src/lib/credit";
-import { mergeSaleLines, normalizePackSettings, resolveSaleLine, unitsRequestedByProduct } from "../src/lib/packaging";
+import { mergeSaleLines, normalizePackSettings, resolveSaleLine, summarizeSaleLines, unitsRequestedByProduct } from "../src/lib/packaging";
 import { displayAuditPlatform, isOfflineAuditPlatform, OFFLINE_DESKTOP_PLATFORM } from "../src/lib/audit-source";
 import {
   buildPurchaseOrderReference,
@@ -1474,6 +1474,26 @@ export class LocalDatabase {
       `)
       .all() as SaleRow[];
 
+    // What each sale contains, for the "Detail" column of the sales list (one query for all sales).
+    const lines = this.db
+      .prepare(`
+        SELECT si.sale_id, 0 AS line_order, si.id AS line_id, p.name AS product_name, si.quantity, si.pack_label, si.pack_count
+        FROM sale_items si
+        INNER JOIN products p ON p.id = si.product_id
+        UNION ALL
+        SELECT ssi.sale_id, 1 AS line_order, ssi.id AS line_id, sv.name AS product_name, ssi.quantity, NULL AS pack_label, NULL AS pack_count
+        FROM sale_service_items ssi
+        INNER JOIN services sv ON sv.id = ssi.service_id
+        ORDER BY sale_id, line_order, line_id
+      `)
+      .all() as Array<{ sale_id: number; product_name: string; quantity: number; pack_label: string | null; pack_count: number | null }>;
+    const linesBySale = new Map<number, Array<{ productName: string; quantity: number; packLabel: string | null; packCount: number | null }>>();
+    lines.forEach((line) => {
+      const saleLines = linesBySale.get(line.sale_id) ?? [];
+      saleLines.push({ productName: line.product_name, quantity: line.quantity, packLabel: line.pack_label, packCount: line.pack_count });
+      linesBySale.set(line.sale_id, saleLines);
+    });
+
     return rows.map((row) => ({
       id: row.id,
       reference: row.reference,
@@ -1482,6 +1502,7 @@ export class LocalDatabase {
       amount: row.total_amount,
       paymentMethod: row.payment_method,
       itemsCount: row.items_count,
+      itemsSummary: summarizeSaleLines(linesBySale.get(row.id) ?? []),
       ...this.mapSaleCredit(row),
     }));
   }

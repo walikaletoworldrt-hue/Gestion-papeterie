@@ -247,6 +247,8 @@ export type SaleRecord = {
   paymentMethod: string;
   status: "Payee" | "En attente";
   itemsCount: number;
+  /** What was sold, on one line ("2 x Cahier, 1 Rame Papier A4"), shown in the sales list. */
+  itemsSummary?: string;
   /** Sale on credit: the client pays later, all or part. */
   isCredit: boolean;
   /** Paid so far: down payment at the sale plus later repayments (the full amount for a cash sale). */

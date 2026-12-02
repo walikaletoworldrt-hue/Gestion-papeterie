@@ -19,7 +19,7 @@ import {
   creditDocumentLines,
   paymentMethodLabel,
 } from "./credit";
-import { mergeSaleLines, normalizePackSettings, resolveSaleLine, saleLineDisplay, unitsRequestedByProduct } from "./packaging";
+import { mergeSaleLines, normalizePackSettings, resolveSaleLine, saleLineDisplay, summarizeSaleLines, unitsRequestedByProduct } from "./packaging";
 import { COMPANY_ID_NAT, COMPANY_LEGAL_LINE, COMPANY_RCCM } from "./company";
 import { displayAuditPlatform, isOfflineAuditPlatform } from "./audit-source";
 import {
@@ -3332,21 +3332,38 @@ export const repository = {
         .select(SUPABASE_SALE_COLUMNS)
         .order("id", { ascending: false });
       const [itemsResult, serviceItemsResult, payments] = await Promise.all([
-        client.from("sale_items").select("sale_id"),
-        client.from("sale_service_items").select("sale_id"),
+        client.from("sale_items").select("sale_id, quantity, pack_label, pack_count, product:products(name)").order("id", { ascending: true }),
+        client.from("sale_service_items").select("sale_id, quantity, service:services(name)").order("id", { ascending: true }),
         listSupabaseDebtPayments(),
       ]);
       const repaidBySale = sumRepaymentsBySale(payments);
 
       const salesRows = ensureData(salesResult.data, salesResult.error) as SupabaseSaleRow[];
-      const itemsRows = ensureData(itemsResult.data, itemsResult.error) as Array<{ sale_id: number }>;
-      const serviceItemsRows = ensureData(serviceItemsResult.data, serviceItemsResult.error) as Array<{ sale_id: number }>;
-      const itemsCountMap = itemsRows.reduce((map, row) => {
-        map.set(row.sale_id, (map.get(row.sale_id) ?? 0) + 1);
-        return map;
-      }, new Map<number, number>());
+      const itemsRows = ensureData(itemsResult.data, itemsResult.error) as Array<
+        Pick<SupabaseSaleItemRow, "sale_id" | "quantity" | "pack_label" | "pack_count" | "product">
+      >;
+      const serviceItemsRows = ensureData(serviceItemsResult.data, serviceItemsResult.error) as Array<{
+        sale_id: number;
+        quantity: number;
+        service?: { name: string | null } | Array<{ name: string | null }> | null;
+      }>;
+      // What each sale contains, for the "Detail" column of the sales list.
+      const linesBySale = new Map<number, Array<{ productName: string; quantity: number; packLabel: string | null; packCount: number | null }>>();
+      const addLine = (saleId: number, line: { productName: string; quantity: number; packLabel: string | null; packCount: number | null }) => {
+        const saleLines = linesBySale.get(saleId) ?? [];
+        saleLines.push(line);
+        linesBySale.set(saleId, saleLines);
+      };
+      itemsRows.forEach((row) => {
+        addLine(row.sale_id, {
+          productName: relationFirst(row.product)?.name ?? "Produit",
+          quantity: Number(row.quantity),
+          packLabel: row.pack_label ?? null,
+          packCount: row.pack_count ?? null,
+        });
+      });
       serviceItemsRows.forEach((row) => {
-        itemsCountMap.set(row.sale_id, (itemsCountMap.get(row.sale_id) ?? 0) + 1);
+        addLine(row.sale_id, { productName: relationFirst(row.service)?.name ?? "Service", quantity: Number(row.quantity), packLabel: null, packCount: null });
       });
 
       return salesRows.map((row) => ({
@@ -3356,7 +3373,8 @@ export const repository = {
         date: formatFrenchDate(row.sold_at),
         amount: Number(row.total_amount),
         paymentMethod: row.payment_method,
-        itemsCount: itemsCountMap.get(row.id) ?? 0,
+        itemsCount: linesBySale.get(row.id)?.length ?? 0,
+        itemsSummary: summarizeSaleLines(linesBySale.get(row.id) ?? []),
         ...mapSupabaseSaleCredit(row, repaidBySale.get(row.id) ?? 0),
       }));
     }

@@ -813,6 +813,18 @@ function toInputDateValue(date: Date) {
   return `${year}-${month}-${day}`;
 }
 
+/** A cybercafe cash entry in the sales list: "Cybercafe - Total caisse (note)". */
+function describeCybercafeEntry(entry: CybercafeSale) {
+  const tariff = entry.quantity > 1 ? `${entry.quantity} x ${entry.tariffName}` : entry.tariffName;
+  const note = entry.note?.trim();
+  return `Cybercafe - ${tariff || "Caisse"}${note ? ` (${note})` : ""}`;
+}
+
+/** Products and services always listed A to Z, so they are quick to find. */
+function sortByName<T>(items: T[], nameOf: (item: T) => string) {
+  return [...items].sort((left, right) => nameOf(left).localeCompare(nameOf(right), "fr", { sensitivity: "base", numeric: true }));
+}
+
 function formatDateOnly(value: string) {
   const parsed = parseSaleDate(value);
   return parsed
@@ -1375,8 +1387,8 @@ export default function App() {
     const nextDebtPayments = settled[15].status === "fulfilled" ? settled[15].value : [];
     const nextPurchaseOrders = settled[16].status === "fulfilled" ? settled[16].value : [];
 
-    setProducts(nextProducts);
-    setServices(nextServices);
+    setProducts(sortByName(nextProducts, (item) => item.name));
+    setServices(sortByName(nextServices, (item) => item.name));
     setClients(nextClients);
     setExpenses(nextExpenses);
     setUsers(nextUsers);
@@ -1387,7 +1399,7 @@ export default function App() {
     setPurchaseOrders(nextPurchaseOrders);
     setActivityHistory(nextActivityHistory);
     setMetrics(nextMetrics);
-    setCurrentStock(nextCurrentStock);
+    setCurrentStock(sortByName(nextCurrentStock, (item) => item.productName));
     setInvoiceSeriesInfo(nextInvoiceSeriesInfo);
     setCybercafeSales(nextCybercafeSales);
     setMikhmonSales(nextMikhmonSales);
@@ -2364,7 +2376,7 @@ export default function App() {
 
     try {
       const nextServices = await repository.saveService(serviceDraft);
-      setServices(nextServices);
+      setServices(sortByName(nextServices, (item) => item.name));
       setServiceModalMode("create");
       setServiceDraft(emptyServiceDraft);
       setActiveModal(null);
@@ -2994,7 +3006,7 @@ export default function App() {
     const query = normalizeText(saleSearch);
     const matchesQuery =
       !query ||
-      [item.reference, item.clientName, item.paymentMethod, item.date, item.status].some((value) =>
+      [item.reference, item.clientName, item.itemsSummary ?? "", item.paymentMethod, item.date, item.status].some((value) =>
         normalizeText(String(value)).includes(query)
       );
 
@@ -3008,8 +3020,35 @@ export default function App() {
 
     return matchesQuery && matchesPeriod;
   });
-  const totalSalesAmount = filteredSales.reduce((sum, sale) => sum + sale.amount, 0);
-  const totalSalesLines = filteredSales.reduce((sum, sale) => sum + sale.itemsCount, 0);
+  // Cybercafe cash entries are shown in the sales list too, with the same search and period.
+  const salesTabCybercafeEntries = cybercafeSales.filter((entry) => {
+    const query = normalizeText(saleSearch);
+    const matchesQuery =
+      !query ||
+      ["Cybercafe", describeCybercafeEntry(entry), entry.paymentMethod, entry.date, entry.userName].some((value) =>
+        normalizeText(String(value)).includes(query)
+      );
+    const entryDate = parseSaleDate(entry.date);
+    const matchesPeriod =
+      !salesPeriodRangeStart ||
+      !salesPeriodRangeEnd ||
+      (entryDate !== null &&
+        entryDate.getTime() >= salesPeriodRangeStart.getTime() &&
+        entryDate.getTime() <= salesPeriodRangeEnd.getTime());
+    return matchesQuery && matchesPeriod;
+  });
+  const salesTabCybercafeAmount = salesTabCybercafeEntries.reduce((sum, entry) => sum + entry.amount, 0);
+  // Newest day first; on the same day, invoices keep their order and the cybercafe entries come after.
+  const salesTabRows: Array<{ kind: "sale"; sale: SaleRecord } | { kind: "cybercafe"; entry: CybercafeSale }> = [
+    ...filteredSales.map((sale) => ({ kind: "sale" as const, sale })),
+    ...salesTabCybercafeEntries.map((entry) => ({ kind: "cybercafe" as const, entry })),
+  ].sort((left, right) => {
+    const leftDay = parseSaleDate(left.kind === "sale" ? left.sale.date : left.entry.date)?.getTime() ?? 0;
+    const rightDay = parseSaleDate(right.kind === "sale" ? right.sale.date : right.entry.date)?.getTime() ?? 0;
+    return rightDay - leftDay;
+  });
+  const totalSalesAmount = filteredSales.reduce((sum, sale) => sum + sale.amount, 0) + salesTabCybercafeAmount;
+  const totalSalesLines = filteredSales.reduce((sum, sale) => sum + sale.itemsCount, 0) + salesTabCybercafeEntries.length;
   const totalCounterSales = filteredSales.filter((sale) => sale.clientName === "Client comptoir").length;
   const salesPeriodExpensesTotal = expenses
     .filter((item) => {
@@ -3030,9 +3069,10 @@ export default function App() {
     const day = parseSaleDate(value);
     return day !== null && day.getTime() >= salesPeriodRangeStart.getTime() && day.getTime() <= salesPeriodRangeEnd.getTime();
   };
-  // Money really received in the period: paid at the sale + debt repayments received in the period.
+  // Money really received in the period: paid at the sale + cybercafe cash + debt repayments received in the period.
   const salesPeriodCollected = roundMoney(
     filteredSales.reduce((sum, sale) => sum + paidAtSale(sale), 0) +
+      salesTabCybercafeAmount +
       debtPayments.filter((payment) => isInSalesPeriod(payment.paidOn)).reduce((sum, payment) => sum + payment.amount, 0)
   );
   const salesPeriodUnpaid = roundMoney(filteredSales.reduce((sum, sale) => sum + sale.balanceDue, 0));
@@ -3792,7 +3832,11 @@ export default function App() {
                   onClick={() => setShowLoginPassword((current) => !current)}
                   aria-label={showLoginPassword ? "Masquer le mot de passe" : "Afficher le mot de passe"}
                 >
-                  <span aria-hidden="true">{showLoginPassword ? "◐" : "◉"}</span>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" />
+                    <circle cx="12" cy="12" r="3" />
+                    {showLoginPassword ? <path d="M3 3l18 18" /> : null}
+                  </svg>
                 </button>
               </div>
             </label>
@@ -5012,7 +5056,7 @@ export default function App() {
             <div className="sales-summary">
               <div className="sales-indicator neutral">
                 <span>Ventes affichees</span>
-                <strong>{filteredSales.length}</strong>
+                <strong>{salesTabRows.length}</strong>
               </div>
               <div className="sales-indicator success">
                 <span>Montant total</span>
@@ -5052,7 +5096,7 @@ export default function App() {
             <div className="section-tools">
               <input
                 className="table-search-input"
-                placeholder="Rechercher par facture, client, date ou paiement"
+                placeholder="Rechercher par facture, client, article, date ou paiement"
                 value={saleSearch}
                 onChange={(event) => setSaleSearch(event.target.value)}
               />
@@ -5074,15 +5118,15 @@ export default function App() {
                   </>
                 ) : null}
               </div>
-              <span className="section-count">{filteredSales.length} resultat(s)</span>
+              <span className="section-count">{salesTabRows.length} resultat(s)</span>
             </div>
             {saleError ? <p className="error-text">{saleError}</p> : null}
-            {sales.length === 0 ? (
+            {sales.length === 0 && cybercafeSales.length === 0 ? (
               <EmptyState
                 title="Aucune vente enregistree"
                 description="Creez une nouvelle vente pour commencer a alimenter votre historique commercial."
               />
-            ) : filteredSales.length === 0 ? (
+            ) : salesTabRows.length === 0 ? (
               <EmptyState title="Aucune vente trouvee" description="Aucune vente ne correspond a votre recherche actuelle." />
             ) : (
             <div className="table-wrap sales-table-wrap">
@@ -5091,6 +5135,7 @@ export default function App() {
                   <tr>
                     <th>Facture</th>
                     <th>Client</th>
+                    <th>Detail</th>
                     <th>Date</th>
                     <th>Montant</th>
                     <th>Lignes</th>
@@ -5101,10 +5146,32 @@ export default function App() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredSales.map((sale) => (
+                  {salesTabRows.map((row) => {
+                    if (row.kind === "cybercafe") {
+                      const entry = row.entry;
+                      return (
+                        <tr key={`cybercafe-${entry.id}`}>
+                          <td className="sales-reference-cell">Cybercafe</td>
+                          <td>{entry.userName || "-"}</td>
+                          <td className="sales-detail-cell">{describeCybercafeEntry(entry)}</td>
+                          <td>{formatDateOnly(entry.date)}</td>
+                          <td className="sales-amount-cell">{formatCurrency(entry.amount)}</td>
+                          <td>1</td>
+                          <td>{entry.paymentMethod}</td>
+                          <td>
+                            <span className="sales-status success">Payee</span>
+                          </td>
+                          <td>-</td>
+                          <td>-</td>
+                        </tr>
+                      );
+                    }
+                    const sale = row.sale;
+                    return (
                     <tr key={sale.id}>
                       <td className="sales-reference-cell">{sale.reference}</td>
                       <td>{sale.clientName}</td>
+                      <td className="sales-detail-cell">{sale.itemsSummary || "-"}</td>
                       <td>{sale.date}</td>
                       <td className="sales-amount-cell">{formatCurrency(sale.amount)}</td>
                       <td>{sale.itemsCount}</td>
@@ -5121,7 +5188,8 @@ export default function App() {
                         </button>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
