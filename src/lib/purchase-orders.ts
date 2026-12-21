@@ -9,6 +9,7 @@ import type {
   PurchaseOrderDraft,
   PurchaseOrderItem,
   PurchaseOrderItemDraft,
+  PurchaseOrderQuoteDraft,
   PurchaseOrderReceiptDraft,
   PurchaseOrderStatus,
 } from "../types";
@@ -133,6 +134,193 @@ export function normalizePurchaseOrderDraft(draft: PurchaseOrderDraft, products:
   }
 
   return { id: draft.id, supplier, note: String(draft.note ?? "").trim(), items: merged };
+}
+
+// ---------------------------------------------------------------------------
+// Prices and documents received for an order
+// ---------------------------------------------------------------------------
+
+export type CheckedQuote = {
+  /** Null when every price was removed. */
+  quotedAt: string | null;
+  note: string;
+  prices: Array<{ item: PurchaseOrderItem; price: number | null }>;
+  pricedCount: number;
+  total: number;
+};
+
+/** Checks the prices typed for an order. Lines left out of the draft keep their price. */
+export function validatePurchaseOrderQuote(order: PurchaseOrder, draft: PurchaseOrderQuoteDraft): CheckedQuote {
+  assertOrderAcceptsQuote(order);
+  const itemsById = new Map(order.items.map((item) => [item.id, item]));
+  const typed = new Map<number, number | null>();
+
+  (draft.prices ?? []).forEach((line) => {
+    const item = itemsById.get(Number(line.itemId));
+    if (!item) {
+      throw new Error("Les articles de ce bon ont change entre-temps. Fermez cette fenetre, rouvrez le bon puis ressaisissez les prix.");
+    }
+    if (line.price === null || line.price === undefined || String(line.price).trim() === "") {
+      typed.set(item.id, null);
+      return;
+    }
+    const price = roundPrice(Number(line.price));
+    if (!Number.isFinite(price) || price <= 0) {
+      throw new Error(`${item.itemName} : le prix doit etre superieur a zero. Laissez la case vide si vous n'avez pas ce prix.`);
+    }
+    typed.set(item.id, price);
+  });
+
+  const prices = order.items.map((item) => ({ item, price: typed.has(item.id) ? (typed.get(item.id) as number | null) : item.quotedPrice }));
+  const pricedCount = prices.filter((line) => line.price !== null).length;
+  const quotedAt = String(draft.quotedAt ?? "").trim();
+  if (pricedCount > 0 && (!/^\d{4}-\d{2}-\d{2}$/.test(quotedAt) || Number.isNaN(Date.parse(quotedAt)))) {
+    throw new Error("Indiquez la date a laquelle vous avez recu les prix.");
+  }
+
+  return {
+    quotedAt: pricedCount > 0 ? quotedAt : null,
+    note: String(draft.note ?? "").trim().slice(0, 500),
+    prices,
+    pricedCount,
+    total: roundPrice(prices.reduce((sum, line) => sum + (line.price ?? 0) * line.item.quantity, 0)),
+  };
+}
+
+export function assertOrderAcceptsQuote(order: Pick<PurchaseOrder, "status" | "reference">) {
+  if (order.status === "annulee") {
+    throw new Error(`Le bon ${order.reference} est annule : ses prix et ses documents ne peuvent plus etre modifies.`);
+  }
+}
+
+function roundPrice(value: number) {
+  return Math.round(value * 100) / 100;
+}
+
+/** Total of the prices received. Articles without a price are not counted. */
+export function quoteSummary(order: Pick<PurchaseOrder, "items">) {
+  const priced = order.items.filter((item) => item.quotedPrice !== null);
+  return {
+    pricedCount: priced.length,
+    itemCount: order.items.length,
+    total: roundPrice(priced.reduce((sum, item) => sum + Number(item.quotedPrice) * item.quantity, 0)),
+  };
+}
+
+export function formatPrice(value: number) {
+  return `${value.toLocaleString("fr-FR", { maximumFractionDigits: 2 })} FC`;
+}
+
+/**
+ * Editing a draft rewrites its lines: the prices already received stay on the same articles
+ * (same article, ordered by the same pack).
+ */
+export function keptQuotedPrice(previous: PurchaseOrderItem[], item: PurchaseOrderItemDraft): number | null {
+  const same = previous.find(
+    (entry) =>
+      (item.productId ? entry.productId === item.productId : !entry.productId && entry.itemName.toLowerCase() === item.itemName.toLowerCase()) &&
+      (entry.packSize ?? null) === (item.packSize ?? null)
+  );
+  return same?.quotedPrice ?? null;
+}
+
+export type PriceHistoryEntry = {
+  key: string;
+  articleKey: string;
+  itemName: string;
+  orderId: number;
+  reference: string;
+  supplier: string;
+  date: string;
+  orderedUnit: string;
+  price: number;
+  /** Price of one stock unit: comparable whatever the pack ordered. */
+  unitPrice: number;
+  unit: string;
+  /** Change in % of the unit price since the previous order of this article. Null for the first one. */
+  change: number | null;
+};
+
+/** Every price received, by article (A-Z) then most recent first. Cancelled orders are left out. */
+export function buildPriceHistory(orders: PurchaseOrder[]): PriceHistoryEntry[] {
+  const byArticle = new Map<string, PriceHistoryEntry[]>();
+  orders.forEach((order) => {
+    if (order.status === "annulee") return;
+    order.items.forEach((item) => {
+      if (item.quotedPrice === null) return;
+      const articleKey = item.productId ? `p${item.productId}` : `n${item.itemName.toLowerCase()}`;
+      const packSize = item.packSize && item.packSize > 1 ? item.packSize : 1;
+      const entry: PriceHistoryEntry = {
+        key: `${order.id}-${item.id}`,
+        articleKey,
+        itemName: item.itemName,
+        orderId: order.id,
+        reference: order.reference,
+        supplier: order.supplier,
+        date: order.quotedAt ?? order.createdAt.slice(0, 10),
+        orderedUnit: packSize > 1 ? `${item.packLabel} de ${packSize}` : item.unit || "piece",
+        price: item.quotedPrice,
+        unitPrice: roundPrice(item.quotedPrice / packSize),
+        unit: item.unit || "piece",
+        change: null,
+      };
+      byArticle.set(articleKey, [...(byArticle.get(articleKey) ?? []), entry]);
+    });
+  });
+
+  return [...byArticle.values()]
+    .map((entries) => {
+      const sorted = [...entries].sort((left, right) => right.date.localeCompare(left.date) || right.orderId - left.orderId);
+      sorted.forEach((entry, index) => {
+        const previous = sorted[index + 1];
+        if (previous && previous.unitPrice > 0) {
+          entry.change = Math.round(((entry.unitPrice - previous.unitPrice) / previous.unitPrice) * 1000) / 10;
+        }
+      });
+      return sorted;
+    })
+    .sort((left, right) => left[0].itemName.localeCompare(right[0].itemName, "fr"))
+    .flat();
+}
+
+export const PURCHASE_ORDER_FILES_BUCKET = "commandes";
+export const MAX_ORDER_FILE_BYTES = 10 * 1024 * 1024;
+const ORDER_FILE_EXTENSIONS: Record<string, string> = {
+  "application/pdf": "pdf",
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+};
+
+/** Files are stored under a random name: the name typed on the phone or PC is only shown. */
+export function buildOrderFileStoragePath(uuid: string, mimeType: string) {
+  return `${uuid.toLowerCase()}.${ORDER_FILE_EXTENSIONS[mimeType]}`;
+}
+
+/** Only names made by buildOrderFileStoragePath: never a path leading elsewhere on the disk. */
+export function isOrderFileStoragePath(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.(pdf|jpg|png|webp)$/.test(value);
+}
+
+/** Checks a document from its content, not only from its name. Returns the cleaned file name. */
+export function validateOrderFile(file: { fileName: string; mimeType: string; bytes: Uint8Array }) {
+  const fileName = String(file.fileName ?? "").replace(/[\u0000-\u001f\\/]/g, " ").replace(/\s+/g, " ").trim().slice(-150) || "document";
+  if (!ORDER_FILE_EXTENSIONS[file.mimeType] || detectOrderFileType(file.bytes) !== file.mimeType) {
+    throw new Error(`${fileName} : seuls les photos (JPG, PNG, WEBP) et les PDF sont acceptes.`);
+  }
+  if (file.bytes.byteLength > MAX_ORDER_FILE_BYTES) {
+    throw new Error(`${fileName} depasse 10 Mo. Envoyez un fichier plus leger.`);
+  }
+  return fileName;
+}
+
+export function detectOrderFileType(bytes: Uint8Array): string | null {
+  const text = (start: number, end: number) => String.fromCharCode(...bytes.subarray(start, end));
+  if (text(0, 5) === "%PDF-") return "application/pdf";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes[0] === 0x89 && text(1, 4) === "PNG") return "image/png";
+  if (text(0, 4) === "RIFF" && text(8, 12) === "WEBP") return "image/webp";
+  return null;
 }
 
 export type CheckedReceiptLine = {

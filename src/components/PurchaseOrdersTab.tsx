@@ -5,14 +5,17 @@ import {
   buildPurchaseOrderText,
   formatOrderDate,
   formatOrderQuantity,
+  formatPrice,
   OPEN_PURCHASE_ORDER_STATUSES,
   orderedUnits,
   pendingUnitsByProduct,
   PURCHASE_ORDER_STATUS_LABELS,
+  quoteSummary,
   remainingQuantity,
   suggestOrderQuantity,
 } from "../lib/purchase-orders";
-import type { Product, PurchaseOrder, PurchaseOrderDraft, PurchaseOrderStatus } from "../types";
+import type { Product, PurchaseOrder, PurchaseOrderDraft, PurchaseOrderFile, PurchaseOrderStatus } from "../types";
+import { OrderFiles, OrderQuoteModal, PriceHistoryPanel } from "./OrderQuote";
 import { EmptyState, Modal } from "./ui";
 
 type ConfirmRequest = {
@@ -107,6 +110,7 @@ export function PurchaseOrdersTab({
   const [detailId, setDetailId] = useState<number | null>(null);
   const [receipt, setReceipt] = useState<ReceiptState | null>(null);
   const [receiptError, setReceiptError] = useState("");
+  const [quoteId, setQuoteId] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
 
@@ -178,6 +182,9 @@ export function PurchaseOrdersTab({
   });
 
   const detailOrder = detailId ? orders.find((order) => order.id === detailId) ?? null : null;
+  const detailPriced = detailOrder ? quoteSummary(detailOrder).pricedCount > 0 : false;
+
+  const quoteOrder = quoteId ? orders.find((order) => order.id === quoteId) ?? null : null;
 
   function errorMessage(error: unknown, fallback: string) {
     return error instanceof Error ? error.message : fallback;
@@ -376,7 +383,9 @@ export function PurchaseOrdersTab({
   function confirmDelete(order: PurchaseOrder) {
     askConfirmation({
       title: "Supprimer le bon de commande",
-      message: `Le bon ${order.reference} (${order.supplier}) sera supprime sur tous les postes.`,
+      message: `Le bon ${order.reference} (${order.supplier}) sera supprime sur tous les postes${
+        order.files.length > 0 ? `, avec ses ${order.files.length} document(s) joint(s)` : ""
+      }.`,
       actionLabel: "Supprimer",
       tone: "danger",
       onConfirm: async () => {
@@ -388,6 +397,37 @@ export function PurchaseOrdersTab({
         }
       },
     });
+  }
+
+  function confirmDeleteFile(order: PurchaseOrder, file: PurchaseOrderFile) {
+    askConfirmation({
+      title: "Supprimer le document",
+      message: `"${file.fileName}" sera supprime du bon ${order.reference} sur tous les postes. Les prix saisis restent.`,
+      actionLabel: "Supprimer",
+      tone: "danger",
+      onConfirm: async () => {
+        const next = await run(() => repository.deletePurchaseOrderFile(order.id, file), "Impossible de supprimer ce document.");
+        if (next) {
+          onOrdersChange(next);
+          showToast("success", "Document supprime.");
+        }
+      },
+    });
+  }
+
+  function renderTotal(order: PurchaseOrder) {
+    const summary = quoteSummary(order);
+    if (summary.pricedCount === 0) return "-";
+    return (
+      <>
+        {formatPrice(summary.total)}
+        {summary.pricedCount < summary.itemCount ? (
+          <small className="orders-muted">
+            {summary.pricedCount}/{summary.itemCount} prix
+          </small>
+        ) : null}
+      </>
+    );
   }
 
   function orderHtml(order: PurchaseOrder, autoPrint: boolean) {
@@ -461,7 +501,9 @@ export function PurchaseOrdersTab({
       const remaining = remainingQuantity(item);
       quantitiesByItem[item.id] = item.productId && remaining > 0 ? String(remaining) : "0";
       const product = item.productId ? productsById.get(item.productId) : undefined;
-      if (product) {
+      if (product && item.quotedPrice !== null) {
+        pricesByItem[item.id] = String(item.quotedPrice);
+      } else if (product) {
         const perOrderedUnit = product.purchasePrice * (item.packSize && item.packSize > 1 ? item.packSize : 1);
         pricesByItem[item.id] = String(Math.round(perOrderedUnit * 100) / 100);
       }
@@ -698,6 +740,8 @@ export function PurchaseOrdersTab({
                   <th>Destinataire</th>
                   <th>Articles</th>
                   <th>Recus</th>
+                  <th>Total</th>
+                  <th>Documents</th>
                   <th>Etat</th>
                   <th>Actions</th>
                 </tr>
@@ -710,6 +754,8 @@ export function PurchaseOrdersTab({
                     <td>{order.supplier}</td>
                     <td>{order.items.length}</td>
                     <td>{order.status === "brouillon" || order.status === "annulee" ? "-" : receivedSummary(order)}</td>
+                    <td>{renderTotal(order)}</td>
+                    <td>{order.files.length || "-"}</td>
                     <td>{renderStatus(order.status)}</td>
                     <td>
                       <div className="orders-row-actions">
@@ -734,6 +780,26 @@ export function PurchaseOrdersTab({
           </div>
         )}
       </section>
+
+      <PriceHistoryPanel orders={orders} onOpenOrder={setDetailId} />
+
+      {quoteOrder ? (
+        <OrderQuoteModal
+          key={quoteOrder.id}
+          order={quoteOrder}
+          orders={orders}
+          onOrdersChange={onOrdersChange}
+          onClose={() => {
+            setQuoteId(null);
+            setDetailId(quoteOrder.id);
+          }}
+          onSaved={(message) => {
+            setQuoteId(null);
+            setDetailId(quoteOrder.id);
+            showToast("success", message);
+          }}
+        />
+      ) : null}
 
       {detailOrder ? (
         <Modal title={`Bon de commande ${detailOrder.reference}`} onClose={() => setDetailId(null)} size="large">
@@ -760,6 +826,12 @@ export function PurchaseOrdersTab({
             </div>
           </div>
           {detailOrder.note ? <p className="orders-help">Remarque : {detailOrder.note}</p> : null}
+          {detailOrder.quotedAt ? (
+            <p className="orders-help">
+              Prix recus le {formatOrderDate(detailOrder.quotedAt)}
+              {detailOrder.quoteNote ? ` - ${detailOrder.quoteNote}` : ""}
+            </p>
+          ) : null}
           <div className="table-wrap">
             <table className="orders-table">
               <thead>
@@ -768,6 +840,8 @@ export function PurchaseOrdersTab({
                   <th>Commande</th>
                   <th>Recu</th>
                   <th>Reste</th>
+                  {detailPriced ? <th>Prix unitaire</th> : null}
+                  {detailPriced ? <th>Montant</th> : null}
                   <th>Observations</th>
                 </tr>
               </thead>
@@ -787,13 +861,40 @@ export function PurchaseOrdersTab({
                           ? formatOrderQuantity(item, remainingQuantity(item))
                           : "Complet"}
                     </td>
+                    {detailPriced ? <td>{item.quotedPrice === null ? "-" : formatPrice(item.quotedPrice)}</td> : null}
+                    {detailPriced ? <td>{item.quotedPrice === null ? "-" : formatPrice(item.quotedPrice * item.quantity)}</td> : null}
                     <td>{item.note || "-"}</td>
                   </tr>
                 ))}
               </tbody>
+              {detailPriced ? (
+                <tfoot>
+                  <tr>
+                    <th colSpan={5}>Total</th>
+                    <th colSpan={2}>{renderTotal(detailOrder)}</th>
+                  </tr>
+                </tfoot>
+              ) : null}
             </table>
           </div>
+          <OrderFiles
+            order={detailOrder}
+            onDelete={(file) => confirmDeleteFile(detailOrder, file)}
+            onError={(message) => showToast("error", message)}
+          />
           <div className="orders-detail-actions">
+            {detailOrder.status !== "annulee" ? (
+              <button
+                className={detailPriced ? "ghost-btn" : "ghost-btn success"}
+                type="button"
+                onClick={() => {
+                  setDetailId(null);
+                  setQuoteId(detailOrder.id);
+                }}
+              >
+                {detailPriced ? "Modifier les prix / joindre un document" : "Ajouter les prix recus"}
+              </button>
+            ) : null}
             <button className="ghost-btn" type="button" onClick={() => printOrder(detailOrder)}>
               Imprimer
             </button>
@@ -1079,6 +1180,11 @@ export function PurchaseOrdersTab({
                 </tbody>
               </table>
             </div>
+            {isSuperAdmin && receipt.order.quotedAt ? (
+              <p className="orders-help">
+                Les prix recus le {formatOrderDate(receipt.order.quotedAt)} sont deja remplis. A l'enregistrement, ils deviennent vos prix d'achat.
+              </p>
+            ) : null}
             {!isSuperAdmin ? <p className="orders-help">Le prix d'achat reste celui fixe par le super administrateur.</p> : null}
             {receiptError ? <p className="error-text">{receiptError}</p> : null}
             <div className="sales-modern-actions">

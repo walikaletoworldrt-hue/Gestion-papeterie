@@ -38,7 +38,15 @@ import {
 import { mergeSaleLines, normalizePackSettings, resolveSaleLine, summarizeSaleLines, unitsRequestedByProduct } from "../src/lib/packaging";
 import { displayAuditPlatform, isOfflineAuditPlatform, OFFLINE_DESKTOP_PLATFORM } from "../src/lib/audit-source";
 import {
+  assertOrderAcceptsQuote,
+  buildOrderFileStoragePath,
   buildPurchaseOrderReference,
+  canManagePurchaseOrders,
+  formatPrice,
+  isOrderFileStoragePath,
+  keptQuotedPrice,
+  validateOrderFile,
+  validatePurchaseOrderQuote,
   canChangePurchaseOrderStatus,
   formatOrderQuantity,
   isPurchaseOrderStatus,
@@ -58,6 +66,9 @@ import type {
   DebtPaymentDraft,
   PurchaseOrder,
   PurchaseOrderDraft,
+  PurchaseOrderFileDraft,
+  PurchaseOrderFileTransfer,
+  PurchaseOrderQuoteDraft,
   PurchaseOrderReceiptDraft,
   PurchaseOrderStatus,
   Client,
@@ -254,7 +265,21 @@ type PurchaseOrderRow = {
   sent_at: string | null;
   received_at: string | null;
   receipts_count: number | null;
+  quoted_at: string | null;
+  quote_note: string | null;
   user_name: string | null;
+};
+
+type PurchaseOrderFileRow = {
+  id: number;
+  order_id: number;
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
+  storage_path: string;
+  added_at: string;
+  user_name: string | null;
+  pending_upload: number;
 };
 
 type PurchaseOrderItemRow = {
@@ -268,6 +293,7 @@ type PurchaseOrderItemRow = {
   pack_size: number | null;
   quantity: number;
   quantity_received: number | null;
+  quoted_price: number | null;
   note: string | null;
 };
 
@@ -367,8 +393,12 @@ export class LocalDatabase {
   // False after a sync failed for lack of Internet; true again after a sync succeeds.
   private internetReachable = true;
 
+  /** Documents received for the purchase orders (photos, PDF), kept on this PC to be readable offline. */
+  private readonly orderFilesDir: string;
+
   constructor(storageDir: string) {
     fs.mkdirSync(storageDir, { recursive: true });
+    this.orderFilesDir = path.join(storageDir, "commandes");
     const filePath = path.join(storageDir, "walikale-papeterie.db");
     this.db = new Database(filePath);
     this.initialize();
@@ -789,7 +819,44 @@ export class LocalDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_purchase_order_items_order ON purchase_order_items(order_id);
       CREATE INDEX IF NOT EXISTS idx_purchase_order_items_product ON purchase_order_items(product_id);
+
+      CREATE TABLE IF NOT EXISTS purchase_order_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        order_id INTEGER NOT NULL,
+        file_name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        storage_path TEXT NOT NULL,
+        added_at TEXT NOT NULL,
+        user_id INTEGER,
+        FOREIGN KEY (order_id) REFERENCES purchase_orders(id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_purchase_order_files_order ON purchase_order_files(order_id);
+
+      -- This PC only: files still to send to (or remove from) the cloud.
+      CREATE TABLE IF NOT EXISTS purchase_order_file_transfers (
+        storage_path TEXT PRIMARY KEY,
+        action TEXT NOT NULL,
+        mime_type TEXT NOT NULL
+      );
     `);
+
+    const hasColumn = (table: string, column: string) =>
+      (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((entry) => entry.name === column);
+    if (!hasColumn("purchase_order_items", "quoted_price")) {
+      this.db.transaction(() => {
+        this.db.exec(`
+          ALTER TABLE purchase_orders ADD COLUMN quoted_at TEXT;
+          ALTER TABLE purchase_orders ADD COLUMN quote_note TEXT;
+          ALTER TABLE purchase_order_items ADD COLUMN quoted_price REAL;
+        `);
+        // The previous version may already have received orders priced on another PC, without their prices.
+        // Read the cloud from the start once, or these prices would be missing here (then erased everywhere).
+        const syncedBefore = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'row_sync_state'").get();
+        if (syncedBefore) this.db.prepare("UPDATE row_sync_state SET last_pulled_version = 0 WHERE id = 1").run();
+      })();
+    }
   }
 
   /** Credit sales: down payment and due day on the sale, repayments in their own table. */
@@ -1597,7 +1664,7 @@ export class LocalDatabase {
     const orders = this.db
       .prepare(`
         SELECT po.id, po.reference, po.supplier, po.status, po.note, po.created_at, po.sent_at, po.received_at,
-               po.receipts_count, u.full_name AS user_name
+               po.receipts_count, po.quoted_at, po.quote_note, u.full_name AS user_name
         FROM purchase_orders po
         LEFT JOIN users u ON u.id = po.user_id
         ORDER BY datetime(po.created_at) DESC, po.id DESC
@@ -1606,13 +1673,25 @@ export class LocalDatabase {
     const items = this.db
       .prepare(`
         SELECT poi.id, poi.order_id, poi.product_id, p.code AS product_code, poi.item_name, poi.unit, poi.pack_label,
-               poi.pack_size, poi.quantity, poi.quantity_received, poi.note
+               poi.pack_size, poi.quantity, poi.quantity_received, poi.quoted_price, poi.note
         FROM purchase_order_items poi
         LEFT JOIN products p ON p.id = poi.product_id
         ORDER BY poi.id ASC
       `)
       .all() as PurchaseOrderItemRow[];
+    const files = this.db
+      .prepare(`
+        SELECT pof.id, pof.order_id, pof.file_name, pof.mime_type, pof.size_bytes, pof.storage_path, pof.added_at,
+               u.full_name AS user_name,
+               EXISTS (SELECT 1 FROM purchase_order_file_transfers t WHERE t.storage_path = pof.storage_path AND t.action = 'upload') AS pending_upload
+        FROM purchase_order_files pof
+        LEFT JOIN users u ON u.id = pof.user_id
+        ORDER BY pof.added_at ASC, pof.id ASC
+      `)
+      .all() as PurchaseOrderFileRow[];
 
+    const filesByOrder = new Map<number, PurchaseOrderFileRow[]>();
+    files.forEach((file) => filesByOrder.set(file.order_id, [...(filesByOrder.get(file.order_id) ?? []), file]));
     const itemsByOrder = new Map<number, PurchaseOrderItemRow[]>();
     items.forEach((item) => itemsByOrder.set(item.order_id, [...(itemsByOrder.get(item.order_id) ?? []), item]));
 
@@ -1627,6 +1706,18 @@ export class LocalDatabase {
       receivedAt: order.received_at,
       receiptsCount: Number(order.receipts_count ?? 0),
       userName: order.user_name ?? "",
+      quotedAt: order.quoted_at,
+      quoteNote: order.quote_note ?? "",
+      files: (filesByOrder.get(order.id) ?? []).map((file) => ({
+        id: file.id,
+        fileName: file.file_name,
+        mimeType: file.mime_type,
+        sizeBytes: Number(file.size_bytes),
+        storagePath: file.storage_path,
+        addedAt: file.added_at,
+        userName: file.user_name ?? "",
+        pendingUpload: Boolean(file.pending_upload),
+      })),
       items: (itemsByOrder.get(order.id) ?? []).map((item) => ({
         id: item.id,
         productId: item.product_id,
@@ -1637,6 +1728,7 @@ export class LocalDatabase {
         packSize: item.pack_size,
         quantity: Number(item.quantity),
         quantityReceived: Number(item.quantity_received ?? 0),
+        quotedPrice: item.quoted_price === null ? null : Number(item.quoted_price),
         note: item.note ?? "",
       })),
     }));
@@ -1661,6 +1753,7 @@ export class LocalDatabase {
     const saveTransaction = this.db.transaction(() => {
       let orderId: number;
       let reference: string;
+      let previousItems: PurchaseOrder["items"] = [];
       if (order.id) {
         const existing = this.getPurchaseOrder(order.id);
         if (existing.status !== "brouillon") {
@@ -1668,6 +1761,7 @@ export class LocalDatabase {
         }
         orderId = existing.id;
         reference = existing.reference;
+        previousItems = existing.items;
         this.db.prepare("UPDATE purchase_orders SET supplier = ?, note = ? WHERE id = ?").run(order.supplier, order.note || null, orderId);
         this.db.prepare("DELETE FROM purchase_order_items WHERE order_id = ?").run(orderId);
       } else {
@@ -1679,11 +1773,11 @@ export class LocalDatabase {
       }
 
       const insertItem = this.db.prepare(`
-        INSERT INTO purchase_order_items (order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+        INSERT INTO purchase_order_items (order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note, quoted_price)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
       `);
       order.items.forEach((item) =>
-        insertItem.run(orderId, item.productId, item.itemName, item.unit, item.packLabel, item.packSize, item.quantity, item.note || null)
+        insertItem.run(orderId, item.productId, item.itemName, item.unit, item.packLabel, item.packSize, item.quantity, item.note || null, keptQuotedPrice(previousItems, item))
       );
 
       this.logAction(
@@ -1735,10 +1829,13 @@ export class LocalDatabase {
       throw new Error("Seuls les bons en brouillon ou annules peuvent etre supprimes.");
     }
     const deleteTransaction = this.db.transaction(() => {
+      order.files.forEach((file) => this.queueOrderFileRemoval(file.storagePath, file.mimeType));
+      this.db.prepare("DELETE FROM purchase_order_files WHERE order_id = ?").run(orderId);
       this.db.prepare("DELETE FROM purchase_order_items WHERE order_id = ?").run(orderId);
       this.db.prepare("DELETE FROM purchase_orders WHERE id = ?").run(orderId);
     });
     deleteTransaction();
+    order.files.forEach((file) => this.removeLocalOrderFile(file.storagePath));
     this.logAction(this.getActorUserId(), "delete", "purchase_orders", orderId, `Suppression du bon de commande ${order.reference} (${order.supplier})`);
     return this.listPurchaseOrders();
   }
@@ -1797,6 +1894,145 @@ export class LocalDatabase {
     receiveTransaction();
 
     return this.listPurchaseOrders();
+  }
+
+  /** Prices sent back by the supplier: a record on the order. Costs and stock only change at the reception. */
+  savePurchaseOrderQuote(draft: PurchaseOrderQuoteDraft): PurchaseOrder[] {
+    this.requirePermission("manage_inventory");
+    const order = this.getPurchaseOrder(draft.orderId);
+    const quote = validatePurchaseOrderQuote(order, draft);
+
+    this.db.transaction(() => {
+      const updateItem = this.db.prepare("UPDATE purchase_order_items SET quoted_price = ? WHERE id = ?");
+      quote.prices.filter((line) => line.price !== line.item.quotedPrice).forEach((line) => updateItem.run(line.price, line.item.id));
+      this.db
+        .prepare("UPDATE purchase_orders SET quoted_at = ?, quote_note = ? WHERE id = ?")
+        .run(quote.quotedAt, quote.note || null, order.id);
+      this.logAction(
+        this.getActorUserId(),
+        "update",
+        "purchase_orders",
+        order.id,
+        quote.pricedCount > 0
+          ? `Prix du bon ${order.reference} (${order.supplier}) : ${quote.pricedCount}/${order.items.length} article(s), total ${formatPrice(quote.total)}`
+          : `Prix retires du bon ${order.reference} (${order.supplier})`
+      );
+    })();
+
+    return this.listPurchaseOrders();
+  }
+
+  /** Keeps the document on this PC and queues it for the cloud, so it works without Internet. */
+  addPurchaseOrderFile(draft: PurchaseOrderFileDraft): PurchaseOrder[] {
+    this.requirePermission("manage_inventory");
+    const order = this.getPurchaseOrder(draft.orderId);
+    assertOrderAcceptsQuote(order);
+    const fileName = validateOrderFile(draft);
+    const storagePath = buildOrderFileStoragePath(crypto.randomUUID(), draft.mimeType);
+    this.storePurchaseOrderFile(storagePath, draft.bytes);
+
+    try {
+      this.db.transaction(() => {
+        this.db
+          .prepare("INSERT INTO purchase_order_files (order_id, file_name, mime_type, size_bytes, storage_path, added_at, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)")
+          .run(order.id, fileName, draft.mimeType, draft.bytes.byteLength, storagePath, new Date().toISOString(), this.getActorUserId());
+        this.db
+          .prepare("INSERT INTO purchase_order_file_transfers (storage_path, action, mime_type) VALUES (?, 'upload', ?)")
+          .run(storagePath, draft.mimeType);
+        this.logAction(this.getActorUserId(), "update", "purchase_orders", order.id, `Document "${fileName}" ajoute au bon ${order.reference} (${order.supplier})`);
+      })();
+    } catch (error) {
+      this.removeLocalOrderFile(storagePath);
+      throw error;
+    }
+    return this.listPurchaseOrders();
+  }
+
+  deletePurchaseOrderFile(fileId: number): PurchaseOrder[] {
+    this.requirePermission("manage_inventory");
+    const order = this.listPurchaseOrders().find((entry) => entry.files.some((file) => file.id === fileId));
+    const file = order?.files.find((entry) => entry.id === fileId);
+    if (!order || !file) {
+      throw new Error("Document introuvable. Il a peut-etre ete supprime sur un autre poste.");
+    }
+    assertOrderAcceptsQuote(order);
+    this.db.transaction(() => {
+      this.queueOrderFileRemoval(file.storagePath, file.mimeType);
+      this.db.prepare("DELETE FROM purchase_order_files WHERE id = ?").run(fileId);
+      this.logAction(this.getActorUserId(), "update", "purchase_orders", order.id, `Document "${file.fileName}" supprime du bon ${order.reference} (${order.supplier})`);
+    })();
+    this.removeLocalOrderFile(file.storagePath);
+    return this.listPurchaseOrders();
+  }
+
+  /** Removal always goes to the cloud: an interrupted upload may have left the file there. */
+  private queueOrderFileRemoval(storagePath: string, mimeType: string) {
+    this.db
+      .prepare(
+        "INSERT INTO purchase_order_file_transfers (storage_path, action, mime_type) VALUES (?, 'delete', ?) ON CONFLICT (storage_path) DO UPDATE SET action = 'delete'"
+      )
+      .run(storagePath, mimeType);
+  }
+
+  private localOrderFilePath(storagePath: string) {
+    if (!isOrderFileStoragePath(storagePath)) {
+      throw new Error("Nom de document invalide.");
+    }
+    return path.join(this.orderFilesDir, storagePath);
+  }
+
+  private removeLocalOrderFile(storagePath: string) {
+    try {
+      fs.rmSync(this.localOrderFilePath(storagePath), { force: true });
+    } catch (error) {
+      // Still open in a viewer: only disk space is lost, the document is no longer listed.
+      console.error("Order file not removed", error);
+    }
+  }
+
+  /** Path of the document on this PC, or null when it has to be downloaded first. */
+  getPurchaseOrderFilePath(storagePath: string): string | null {
+    this.requirePermission("manage_inventory");
+    const filePath = this.localOrderFilePath(storagePath);
+    return fs.existsSync(filePath) ? filePath : null;
+  }
+
+  readPurchaseOrderFile(storagePath: string): Uint8Array | null {
+    const filePath = this.getPurchaseOrderFilePath(storagePath);
+    return filePath ? fs.readFileSync(filePath) : null;
+  }
+
+  storePurchaseOrderFile(storagePath: string, bytes: Uint8Array) {
+    this.requirePermission("manage_inventory");
+    const filePath = this.localOrderFilePath(storagePath);
+    fs.mkdirSync(this.orderFilesDir, { recursive: true });
+    // Written aside then renamed: a power cut never leaves half a document.
+    fs.writeFileSync(`${filePath}.tmp`, bytes);
+    fs.renameSync(`${filePath}.tmp`, filePath);
+  }
+
+  /** Files to send or remove. Empty for the other profiles: the cloud only accepts administrators. */
+  listPurchaseOrderFileTransfers(): PurchaseOrderFileTransfer[] {
+    if (!canManagePurchaseOrders(this.requireAuthenticatedUser().role)) return [];
+    // The order was deleted on another device before its document was sent.
+    this.db
+      .prepare(
+        "DELETE FROM purchase_order_file_transfers WHERE action = 'upload' AND storage_path NOT IN (SELECT storage_path FROM purchase_order_files)"
+      )
+      .run();
+    return (
+      this.db.prepare("SELECT storage_path, action, mime_type FROM purchase_order_file_transfers ORDER BY rowid ASC").all() as Array<{
+        storage_path: string;
+        action: PurchaseOrderFileTransfer["action"];
+        mime_type: string;
+      }>
+    ).map((row) => ({ storagePath: row.storage_path, action: row.action, mimeType: row.mime_type }));
+  }
+
+  finishPurchaseOrderFileTransfer(storagePath: string, action: PurchaseOrderFileTransfer["action"]) {
+    this.requireAuthenticatedUser();
+    // Same action only: the document may have been deleted here while it was being sent.
+    this.db.prepare("DELETE FROM purchase_order_file_transfers WHERE storage_path = ? AND action = ?").run(storagePath, action);
   }
 
   private generatePurchaseOrderReference() {
@@ -1928,6 +2164,10 @@ export class LocalDatabase {
   getPendingSyncOverview(): SyncPendingOverview {
     const sessionUser = this.sessionUserId ? this.getUserRowById(this.sessionUserId) : undefined;
     const buckets: SyncConflictBucket[] = countLocalChanges(this.db, { includeUsers: sessionUser?.role === "Super admin" });
+    if (canManagePurchaseOrders(sessionUser?.role)) {
+      const files = this.listPurchaseOrderFileTransfers().length;
+      if (files > 0) buckets.push({ key: "purchase_order_files", label: "purchase_order_files", count: files });
+    }
     return { buckets, latestChangedAt: null };
   }
 
@@ -1991,8 +2231,9 @@ export class LocalDatabase {
       replenishments: this.db.prepare("SELECT id, product_id, quantity, purchase_price, supplier, lot_number, transport_total, replenished_at, cycle_id, NULL as user_id, note FROM replenishments ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       sales: this.db.prepare("SELECT id, reference, client_id, sold_at, total_amount, payment_method, cycle_id, NULL as user_id, amount_paid, due_date FROM sales ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       debtPayments: this.db.prepare("SELECT id, sale_id, amount, paid_at, payment_method, note, NULL as user_id FROM debt_payments ORDER BY id ASC").all() as Array<Record<string, unknown>>,
-      purchaseOrders: this.db.prepare("SELECT id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, NULL as user_id FROM purchase_orders ORDER BY id ASC").all() as Array<Record<string, unknown>>,
-      purchaseOrderItems: this.db.prepare("SELECT id, order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note FROM purchase_order_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
+      purchaseOrders: this.db.prepare("SELECT id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, NULL as user_id FROM purchase_orders ORDER BY id ASC").all() as Array<Record<string, unknown>>,
+      purchaseOrderItems: this.db.prepare("SELECT id, order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note, quoted_price FROM purchase_order_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
+      purchaseOrderFiles: this.db.prepare("SELECT id, order_id, file_name, mime_type, size_bytes, storage_path, added_at, NULL as user_id FROM purchase_order_files ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       saleItems: this.db.prepare("SELECT id, sale_id, product_id, quantity, unit_price, line_total, pack_label, pack_count, pack_size FROM sale_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       saleServiceItems: this.db.prepare("SELECT id, sale_id, service_id, quantity, unit_price, line_total FROM sale_service_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       cybercafeSales: this.db.prepare("SELECT id, tariff_id, quantity, unit_price, total_amount, sold_at, payment_method, note, user_id FROM cybercafe_sales ORDER BY id ASC").all() as Array<Record<string, unknown>>,
@@ -2028,6 +2269,7 @@ export class LocalDatabase {
     }));
 
     const replaceTransaction = this.db.transaction(() => {
+      this.db.prepare("DELETE FROM purchase_order_files").run();
       this.db.prepare("DELETE FROM purchase_order_items").run();
       this.db.prepare("DELETE FROM purchase_orders").run();
       this.db.prepare("DELETE FROM debt_payments").run();
@@ -2090,12 +2332,16 @@ export class LocalDatabase {
         VALUES (@id, @sale_id, @amount, @paid_at, @payment_method, @note, @user_id)
       `);
       const insertPurchaseOrders = this.db.prepare(`
-        INSERT INTO purchase_orders (id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, user_id)
-        VALUES (@id, @reference, @supplier, @status, @note, @created_at, @sent_at, @received_at, @receipts_count, @user_id)
+        INSERT INTO purchase_orders (id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, user_id)
+        VALUES (@id, @reference, @supplier, @status, @note, @created_at, @sent_at, @received_at, @receipts_count, @quoted_at, @quote_note, @user_id)
+      `);
+      const insertPurchaseOrderFiles = this.db.prepare(`
+        INSERT INTO purchase_order_files (id, order_id, file_name, mime_type, size_bytes, storage_path, added_at, user_id)
+        VALUES (@id, @order_id, @file_name, @mime_type, @size_bytes, @storage_path, @added_at, @user_id)
       `);
       const insertPurchaseOrderItems = this.db.prepare(`
-        INSERT INTO purchase_order_items (id, order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note)
-        VALUES (@id, @order_id, @product_id, @item_name, @unit, @pack_label, @pack_size, @quantity, @quantity_received, @note)
+        INSERT INTO purchase_order_items (id, order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note, quoted_price)
+        VALUES (@id, @order_id, @product_id, @item_name, @unit, @pack_label, @pack_size, @quantity, @quantity_received, @note, @quoted_price)
       `);
       const insertSaleItems = this.db.prepare(`
         INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price, line_total, pack_label, pack_count, pack_size)
@@ -2149,6 +2395,7 @@ export class LocalDatabase {
       (snapshot.stockMovements ?? []).forEach((row) => insertStockMovements.run(toSqliteParams(insertStockMovements, row)));
       (snapshot.purchaseOrders ?? []).forEach((row) => insertPurchaseOrders.run(toSqliteParams(insertPurchaseOrders, row)));
       (snapshot.purchaseOrderItems ?? []).forEach((row) => insertPurchaseOrderItems.run(toSqliteParams(insertPurchaseOrderItems, row)));
+      (snapshot.purchaseOrderFiles ?? []).forEach((row) => insertPurchaseOrderFiles.run(toSqliteParams(insertPurchaseOrderFiles, row)));
       const importedAt = new Date().toISOString();
       (snapshot.auditLogs ?? []).forEach((row) => insertAuditLogs.run(toSqliteParams(insertAuditLogs, { ...row, synced_at: importedAt })));
     });

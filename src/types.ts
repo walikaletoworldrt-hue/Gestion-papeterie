@@ -342,7 +342,22 @@ export type PurchaseOrderItem = {
   quantity: number;
   /** Quantity received so far, same unit as quantity. */
   quantityReceived: number;
+  /** Price given by the supplier for one ordered unit (one pack when ordered by the pack). Null = no price yet. */
+  quotedPrice: number | null;
   note: string;
+};
+
+/** Document received for an order (photo or PDF of the prices). The file itself is in Supabase Storage. */
+export type PurchaseOrderFile = {
+  id: number;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  storagePath: string;
+  addedAt: string;
+  userName: string;
+  /** Added on this PC and not sent to the cloud yet. */
+  pendingUpload: boolean;
 };
 
 export type PurchaseOrder = {
@@ -357,7 +372,33 @@ export type PurchaseOrder = {
   /** Number of receptions already recorded (used to name the stock lots). */
   receiptsCount: number;
   userName: string;
+  /** Day (YYYY-MM-DD) the supplier's prices were received. Null = no price yet. */
+  quotedAt: string | null;
+  quoteNote: string;
   items: PurchaseOrderItem[];
+  files: PurchaseOrderFile[];
+};
+
+export type PurchaseOrderQuoteDraft = {
+  orderId: number;
+  quotedAt: string;
+  note: string;
+  /** Price of one ordered unit; null = no price for this article. */
+  prices: Array<{ itemId: number; price: number | null }>;
+};
+
+export type PurchaseOrderFileDraft = {
+  orderId: number;
+  fileName: string;
+  mimeType: string;
+  bytes: Uint8Array;
+};
+
+/** File waiting to be sent to (or removed from) the cloud. */
+export type PurchaseOrderFileTransfer = {
+  storagePath: string;
+  action: "upload" | "delete";
+  mimeType: string;
 };
 
 export type PurchaseOrderItemDraft = {
@@ -526,6 +567,8 @@ export type SyncSnapshot = {
   /** Missing in backups made before purchase orders existed. */
   purchaseOrders?: Array<Record<string, unknown>>;
   purchaseOrderItems?: Array<Record<string, unknown>>;
+  /** Description of the documents only: the files are not in the backup. */
+  purchaseOrderFiles?: Array<Record<string, unknown>>;
 };
 
 export type DesktopApi = {
@@ -554,6 +597,15 @@ export type DesktopApi = {
   setPurchaseOrderStatus: (orderId: number, status: PurchaseOrderStatus) => Promise<PurchaseOrder[]>;
   deletePurchaseOrder: (orderId: number) => Promise<PurchaseOrder[]>;
   receivePurchaseOrder: (draft: PurchaseOrderReceiptDraft) => Promise<PurchaseOrder[]>;
+  savePurchaseOrderQuote: (draft: PurchaseOrderQuoteDraft) => Promise<PurchaseOrder[]>;
+  addPurchaseOrderFile: (draft: PurchaseOrderFileDraft) => Promise<PurchaseOrder[]>;
+  deletePurchaseOrderFile: (fileId: number) => Promise<PurchaseOrder[]>;
+  /** False when the file is not on this PC yet (it has to be downloaded first). */
+  openPurchaseOrderFile: (storagePath: string) => Promise<boolean>;
+  storePurchaseOrderFile: (storagePath: string, bytes: Uint8Array) => Promise<void>;
+  readPurchaseOrderFile: (storagePath: string) => Promise<Uint8Array | null>;
+  listPurchaseOrderFileTransfers: () => Promise<PurchaseOrderFileTransfer[]>;
+  finishPurchaseOrderFileTransfer: (storagePath: string, action: PurchaseOrderFileTransfer["action"]) => Promise<void>;
   printSaleInvoice: (saleId: number) => Promise<boolean>;
   exportSalePdf: (saleId: number) => Promise<string | null>;
   printSaleReceipt: (saleId: number) => Promise<boolean>;

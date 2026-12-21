@@ -92,14 +92,20 @@ export const ROW_SYNC_SCHEMA: RowSyncTableSchema[] = [
   },
   {
     table: "purchase_orders",
-    columns: ["reference", "supplier", "status", "note", "created_at", "sent_at", "received_at", "receipts_count"],
+    columns: ["reference", "supplier", "status", "note", "created_at", "sent_at", "received_at", "receipts_count", "quoted_at", "quote_note"],
     references: { user_id: "users" },
     naturalKeys: ["reference"],
   },
   {
     table: "purchase_order_items",
-    columns: ["item_name", "unit", "pack_label", "pack_size", "quantity", "quantity_received", "note"],
+    columns: ["item_name", "unit", "pack_label", "pack_size", "quantity", "quantity_received", "note", "quoted_price"],
     references: { order_id: "purchase_orders", product_id: "products" },
+  },
+  {
+    table: "purchase_order_files",
+    columns: ["file_name", "mime_type", "size_bytes", "storage_path", "added_at"],
+    references: { order_id: "purchase_orders", user_id: "users" },
+    naturalKeys: ["storage_path"],
   },
   {
     table: "cybercafe_sales",

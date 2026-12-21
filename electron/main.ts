@@ -20,6 +20,9 @@ import type {
   SaleDraft,
   DebtPaymentDraft,
   PurchaseOrderDraft,
+  PurchaseOrderFileDraft,
+  PurchaseOrderFileTransfer,
+  PurchaseOrderQuoteDraft,
   PurchaseOrderReceiptDraft,
   PurchaseOrderStatus,
   ServiceDraft,
@@ -75,6 +78,23 @@ function registerIpc() {
   ipcMain.handle("orders:status", (_event, orderId: number, status: PurchaseOrderStatus) => database.setPurchaseOrderStatus(orderId, status));
   ipcMain.handle("orders:delete", (_event, orderId: number) => database.deletePurchaseOrder(orderId));
   ipcMain.handle("orders:receive", (_event, draft: PurchaseOrderReceiptDraft) => database.receivePurchaseOrder(draft));
+  ipcMain.handle("orders:quote", (_event, draft: PurchaseOrderQuoteDraft) => database.savePurchaseOrderQuote(draft));
+  ipcMain.handle("orders:file-add", (_event, draft: PurchaseOrderFileDraft) => database.addPurchaseOrderFile(draft));
+  ipcMain.handle("orders:file-delete", (_event, fileId: number) => database.deletePurchaseOrderFile(fileId));
+  ipcMain.handle("orders:file-open", async (_event, storagePath: string) => {
+    const filePath = database.getPurchaseOrderFilePath(storagePath);
+    if (!filePath) return false;
+    const problem = await shell.openPath(filePath);
+    // No program for this kind of file: show it in its folder instead.
+    if (problem) shell.showItemInFolder(filePath);
+    return true;
+  });
+  ipcMain.handle("orders:file-store", (_event, storagePath: string, bytes: Uint8Array) => database.storePurchaseOrderFile(storagePath, bytes));
+  ipcMain.handle("orders:file-read", (_event, storagePath: string) => database.readPurchaseOrderFile(storagePath));
+  ipcMain.handle("orders:file-transfers", () => database.listPurchaseOrderFileTransfers());
+  ipcMain.handle("orders:file-transfer-done", (_event, storagePath: string, action: PurchaseOrderFileTransfer["action"]) =>
+    database.finishPurchaseOrderFileTransfer(storagePath, action)
+  );
   ipcMain.handle("sales:print", async (_event, saleId: number) => {
     try {
       const sale = database.getSaleDetail(saleId);

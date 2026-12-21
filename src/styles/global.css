@@ -3758,6 +3758,57 @@ button.dashboard-alert-chip {
   font-weight: 500;
 }
 
+.orders-table tfoot th {
+  text-align: left;
+  color: #16335b;
+}
+
+.orders-price-cell input {
+  width: 8rem;
+}
+
+.orders-subtitle {
+  margin: 1.1rem 0 0.5rem;
+  color: #16335b;
+  font-size: 0.95rem;
+}
+
+.orders-files {
+  display: grid;
+  gap: 0.45rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.orders-files li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid #dbe6f3;
+  border-radius: 0.7rem;
+  background: #fafcff;
+}
+
+.orders-files li strong {
+  overflow-wrap: anywhere;
+}
+
+.orders-change {
+  font-weight: 700;
+}
+
+.orders-change.up {
+  color: #b42318;
+}
+
+.orders-change.down {
+  color: #1a7f4b;
+}
+
 .orders-row-off td {
   opacity: 0.55;
 }

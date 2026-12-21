@@ -1,5 +1,6 @@
 import { createClient } from "@supabase/supabase-js";
 import { hasSupabaseConfig, supabase } from "./supabase";
+import { downloadOrderFile, removeOrderFiles, transferOrderFiles, uploadOrderFile } from "./order-files";
 import { runRowSync } from "./row-sync-engine";
 import {
   checkCorrectedStock,
@@ -23,7 +24,13 @@ import { mergeSaleLines, normalizePackSettings, resolveSaleLine, saleLineDisplay
 import { COMPANY_ID_NAT, COMPANY_LEGAL_LINE, COMPANY_RCCM } from "./company";
 import { displayAuditPlatform, isOfflineAuditPlatform } from "./audit-source";
 import {
+  assertOrderAcceptsQuote,
+  buildOrderFileStoragePath,
   buildPurchaseOrderReference,
+  formatPrice,
+  keptQuotedPrice,
+  validateOrderFile,
+  validatePurchaseOrderQuote,
   canChangePurchaseOrderStatus,
   canManagePurchaseOrders,
   formatOrderQuantity,
@@ -42,6 +49,9 @@ import type {
   DebtPaymentDraft,
   PurchaseOrder,
   PurchaseOrderDraft,
+  PurchaseOrderFile,
+  PurchaseOrderFileDraft,
+  PurchaseOrderQuoteDraft,
   PurchaseOrderReceiptDraft,
   PurchaseOrderStatus,
   ActivityHistoryItem,
@@ -528,6 +538,7 @@ type SupabasePurchaseOrderItemRow = {
   pack_size: number | null;
   quantity: number;
   quantity_received: number | null;
+  quoted_price: number | null;
   note: string | null;
   product?: { code: string | null } | Array<{ code: string | null }> | null;
 };
@@ -542,16 +553,28 @@ type SupabasePurchaseOrderRow = {
   sent_at: string | null;
   received_at: string | null;
   receipts_count: number | null;
+  quoted_at: string | null;
+  quote_note: string | null;
   user?: { full_name: string | null } | Array<{ full_name: string | null }> | null;
   items?: SupabasePurchaseOrderItemRow[] | null;
+  files?: Array<{
+    id: number;
+    file_name: string;
+    mime_type: string;
+    size_bytes: number;
+    storage_path: string;
+    added_at: string;
+    user?: { full_name: string | null } | Array<{ full_name: string | null }> | null;
+  }> | null;
 };
 
 const SUPABASE_PURCHASE_ORDER_COLUMNS =
-  "id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, user:users(full_name), " +
-  "items:purchase_order_items(id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note, product:products(code))";
+  "id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, user:users(full_name), " +
+  "files:purchase_order_files(id, file_name, mime_type, size_bytes, storage_path, added_at, user:users(full_name)), " +
+  "items:purchase_order_items(id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, quoted_price, note, product:products(code))";
 
 const PURCHASE_ORDER_MIGRATION_HINT =
-  "Supabase n'est pas a jour pour les commandes : executez database/supabase-commandes-migration.sql dans Supabase > SQL Editor.";
+  "Supabase n'est pas a jour pour les commandes : executez database/supabase-commandes-migration.sql puis database/supabase-prix-commandes-migration.sql dans Supabase > SQL Editor.";
 
 function mapSupabasePurchaseOrder(row: SupabasePurchaseOrderRow): PurchaseOrder {
   return {
@@ -565,6 +588,20 @@ function mapSupabasePurchaseOrder(row: SupabasePurchaseOrderRow): PurchaseOrder 
     receivedAt: row.received_at,
     receiptsCount: Number(row.receipts_count ?? 0),
     userName: relationFirst(row.user)?.full_name ?? "",
+    quotedAt: row.quoted_at,
+    quoteNote: row.quote_note ?? "",
+    files: [...(row.files ?? [])]
+      .sort((left, right) => left.id - right.id)
+      .map((file) => ({
+        id: file.id,
+        fileName: file.file_name,
+        mimeType: file.mime_type,
+        sizeBytes: Number(file.size_bytes),
+        storagePath: file.storage_path,
+        addedAt: file.added_at,
+        userName: relationFirst(file.user)?.full_name ?? "",
+        pendingUpload: false,
+      })),
     items: [...(row.items ?? [])]
       .sort((left, right) => left.id - right.id)
       .map((item) => ({
@@ -577,6 +614,7 @@ function mapSupabasePurchaseOrder(row: SupabasePurchaseOrderRow): PurchaseOrder 
         packSize: item.pack_size,
         quantity: Number(item.quantity),
         quantityReceived: Number(item.quantity_received ?? 0),
+        quotedPrice: item.quoted_price === null ? null : Number(item.quoted_price),
         note: item.note ?? "",
       })),
   };
@@ -1705,7 +1743,7 @@ const syncBucketDefinitions: Record<string, { label: string; tables: string[] }>
   replenishments: { label: "Reapprovisionnements", tables: ["replenishments"] },
   sales: { label: "Ventes et mouvements", tables: ["sales", "sale_items", "sale_service_items", "stock_movements"] },
   debts: { label: "Dettes", tables: ["debt_payments"] },
-  purchase_orders: { label: "Commandes", tables: ["purchase_orders", "purchase_order_items"] },
+  purchase_orders: { label: "Commandes", tables: ["purchase_orders", "purchase_order_items", "purchase_order_files"] },
   users: { label: "Utilisateurs", tables: ["users"] },
   invoice_sequences: { label: "Facturation", tables: ["invoice_sequences"] },
   inventory_cycles: { label: "Inventaire", tables: ["inventory_cycles"] },
@@ -2400,6 +2438,11 @@ async function runDesktopRowSync(options: { pullOnly: boolean }): Promise<SyncSt
         await syncUsersToSupabase((snapshot.users ?? []).filter((user) => wanted.has(String(user.username ?? "").toLowerCase())));
       },
     });
+
+    // After the rows: the document is only useful once its order is in the cloud.
+    if (!options.pullOnly && deviceCode) {
+      report.failures.push(...(await transferOrderFiles(client, desktopApi)));
+    }
 
     if (report.failures.length > 0) {
       const shown = report.failures.slice(0, 3).join(" | ");
@@ -4063,6 +4106,7 @@ export const repository = {
     const order = normalizePurchaseOrderDraft(draft, await this.listProducts());
     let orderId: number;
     let reference: string;
+    let previousItems: PurchaseOrder["items"] = [];
 
     if (order.id) {
       const existing = await getSupabasePurchaseOrder(order.id);
@@ -4071,6 +4115,7 @@ export const repository = {
       }
       orderId = existing.id;
       reference = existing.reference;
+      previousItems = existing.items;
       const updateResult = await client.from("purchase_orders").update({ supplier: order.supplier, note: order.note || null }).eq("id", orderId);
       ensureData(updateResult.data ?? [], updateResult.error);
       const deleteResult = await client.from("purchase_order_items").delete().eq("order_id", orderId);
@@ -4100,6 +4145,7 @@ export const repository = {
         quantity: item.quantity,
         quantity_received: 0,
         note: item.note || null,
+        quoted_price: keptQuotedPrice(previousItems, item),
       }))
     );
     ensureData(itemsResult.data ?? [], itemsResult.error);
@@ -4169,6 +4215,8 @@ export const repository = {
     ensureData(itemsResult.data ?? [], itemsResult.error);
     const orderResult = await client.from("purchase_orders").delete().eq("id", orderId);
     ensureData(orderResult.data ?? [], orderResult.error);
+    // The order is gone (its document lines with it): a leftover file is only lost space.
+    await removeOrderFiles(client, order.files.map((file) => file.storagePath)).catch((error) => console.error("Order files not removed", error));
 
     await insertSupabaseAuditLog(client, {
       action: "delete",
@@ -4270,6 +4318,144 @@ export const repository = {
     });
 
     return listSupabasePurchaseOrders();
+  },
+
+  /** Prices sent back by the supplier: a record on the order. Costs and stock only change at the reception. */
+  async savePurchaseOrderQuote(draft: PurchaseOrderQuoteDraft): Promise<PurchaseOrder[]> {
+    if (window.desktopApi) {
+      return window.desktopApi.savePurchaseOrderQuote(draft);
+    }
+
+    if (!isSupabaseEnabled()) {
+      throw new Error("Les commandes ne sont pas disponibles en mode demonstration.");
+    }
+
+    const client = getSupabaseClient();
+    await requireSupabasePurchaseOrderAccess();
+    const order = await getSupabasePurchaseOrder(draft.orderId);
+    const quote = validatePurchaseOrderQuote(order, draft);
+
+    for (const line of quote.prices) {
+      if (line.price === line.item.quotedPrice) continue;
+      const itemResult = await client.from("purchase_order_items").update({ quoted_price: line.price }).eq("id", line.item.id);
+      ensureData(itemResult.data ?? [], itemResult.error);
+    }
+    const orderResult = await client
+      .from("purchase_orders")
+      .update({ quoted_at: quote.quotedAt, quote_note: quote.note || null })
+      .eq("id", order.id);
+    ensureData(orderResult.data ?? [], orderResult.error);
+
+    await insertSupabaseAuditLog(client, {
+      action: "update",
+      target_table: "purchase_orders",
+      target_id: order.id,
+      details:
+        quote.pricedCount > 0
+          ? `Prix du bon ${order.reference} (${order.supplier}) : ${quote.pricedCount}/${order.items.length} article(s), total ${formatPrice(quote.total)}`
+          : `Prix retires du bon ${order.reference} (${order.supplier})`,
+    });
+
+    return listSupabasePurchaseOrders();
+  },
+
+  /** Joins a document (photo or PDF) to an order. On a PC it is kept locally, then sent at the next sync. */
+  async addPurchaseOrderFile(draft: PurchaseOrderFileDraft): Promise<PurchaseOrder[]> {
+    if (window.desktopApi) {
+      return window.desktopApi.addPurchaseOrderFile(draft);
+    }
+
+    if (!isSupabaseEnabled()) {
+      throw new Error("Les commandes ne sont pas disponibles en mode demonstration.");
+    }
+
+    const client = getSupabaseClient();
+    const profile = await requireSupabasePurchaseOrderAccess();
+    const order = await getSupabasePurchaseOrder(draft.orderId);
+    assertOrderAcceptsQuote(order);
+    const fileName = validateOrderFile(draft);
+    const storagePath = buildOrderFileStoragePath(crypto.randomUUID(), draft.mimeType);
+
+    await uploadOrderFile(client, storagePath, draft.mimeType, draft.bytes);
+    const insertResult = await client.from("purchase_order_files").insert({
+      order_id: order.id,
+      file_name: fileName,
+      mime_type: draft.mimeType,
+      size_bytes: draft.bytes.byteLength,
+      storage_path: storagePath,
+      user_id: profile?.id ?? null,
+    });
+    if (insertResult.error) {
+      await removeOrderFiles(client, [storagePath]).catch(() => undefined);
+    }
+    ensureData(insertResult.data ?? [], insertResult.error);
+
+    await insertSupabaseAuditLog(client, {
+      action: "update",
+      target_table: "purchase_orders",
+      target_id: order.id,
+      details: `Document "${fileName}" ajoute au bon ${order.reference} (${order.supplier})`,
+    });
+
+    return listSupabasePurchaseOrders();
+  },
+
+  async deletePurchaseOrderFile(orderId: number, file: PurchaseOrderFile): Promise<PurchaseOrder[]> {
+    if (window.desktopApi) {
+      return window.desktopApi.deletePurchaseOrderFile(file.id);
+    }
+
+    if (!isSupabaseEnabled()) {
+      throw new Error("Les commandes ne sont pas disponibles en mode demonstration.");
+    }
+
+    const client = getSupabaseClient();
+    await requireSupabasePurchaseOrderAccess();
+    const order = await getSupabasePurchaseOrder(orderId);
+    assertOrderAcceptsQuote(order);
+    const deleteResult = await client.from("purchase_order_files").delete().eq("id", file.id).eq("order_id", order.id);
+    ensureData(deleteResult.data ?? [], deleteResult.error);
+    await removeOrderFiles(client, [file.storagePath]).catch((error) => console.error("Order file not removed", error));
+
+    await insertSupabaseAuditLog(client, {
+      action: "update",
+      target_table: "purchase_orders",
+      target_id: order.id,
+      details: `Document "${file.fileName}" supprime du bon ${order.reference} (${order.supplier})`,
+    });
+
+    return listSupabasePurchaseOrders();
+  },
+
+  /** Opens a document: with the PC's own viewer, or in a new tab on the web. */
+  async openPurchaseOrderFile(file: PurchaseOrderFile): Promise<void> {
+    if (window.desktopApi) {
+      if (await window.desktopApi.openPurchaseOrderFile(file.storagePath)) return;
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        throw new Error("Ce document a ete ajoute sur un autre poste. Connectez-vous a Internet pour l'ouvrir une premiere fois.");
+      }
+      const blob = await downloadOrderFile(await ensureDesktopSupabaseSession(), file.storagePath);
+      await window.desktopApi.storePurchaseOrderFile(file.storagePath, new Uint8Array(await blob.arrayBuffer()));
+      await window.desktopApi.openPurchaseOrderFile(file.storagePath);
+      return;
+    }
+
+    // Opened before the download, during the click: later, the browser would block it as a popup.
+    const tab = window.open("", "_blank");
+    if (!tab) {
+      throw new Error("Impossible d'ouvrir le document. Autorisez les popups puis reessayez.");
+    }
+    try {
+      tab.document.title = file.fileName;
+      tab.document.body.textContent = "Chargement du document...";
+      const blob = await downloadOrderFile(getSupabaseClient(), file.storagePath);
+      const url = URL.createObjectURL(new Blob([blob], { type: file.mimeType }));
+      tab.location.href = url;
+      window.setTimeout(() => URL.revokeObjectURL(url), 5 * 60_000);
+    } catch (error) {
+      tab.close();
+      throw error;
+    }
   },
 
   /** PDF of a purchase order in the Downloads folder (desktop only). */
