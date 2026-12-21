@@ -6,10 +6,13 @@ import {
   formatOrderDate,
   formatOrderQuantity,
   formatPrice,
+  givenPrice,
   OPEN_PURCHASE_ORDER_STATUSES,
   orderedUnits,
   pendingUnitsByProduct,
+  priceSizeLabel,
   PURCHASE_ORDER_STATUS_LABELS,
+  quotedLineTotal,
   quoteSummary,
   remainingQuantity,
   suggestOrderQuantity,
@@ -415,6 +418,17 @@ export function PurchaseOrdersTab({
     });
   }
 
+  function renderGivenPrice(item: PurchaseOrder["items"][number]) {
+    const given = givenPrice(item);
+    if (!given) return "-";
+    return (
+      <>
+        {formatPrice(given.price)}
+        <small className="orders-muted">par {priceSizeLabel(item, given.size)}</small>
+      </>
+    );
+  }
+
   function renderTotal(order: PurchaseOrder) {
     const summary = quoteSummary(order);
     if (summary.pricedCount === 0) return "-";
@@ -788,6 +802,7 @@ export function PurchaseOrdersTab({
           key={quoteOrder.id}
           order={quoteOrder}
           orders={orders}
+          products={products}
           onOrdersChange={onOrdersChange}
           onClose={() => {
             setQuoteId(null);
@@ -840,7 +855,7 @@ export function PurchaseOrdersTab({
                   <th>Commande</th>
                   <th>Recu</th>
                   <th>Reste</th>
-                  {detailPriced ? <th>Prix unitaire</th> : null}
+                  {detailPriced ? <th>Prix recu</th> : null}
                   {detailPriced ? <th>Montant</th> : null}
                   <th>Observations</th>
                 </tr>
@@ -861,8 +876,8 @@ export function PurchaseOrdersTab({
                           ? formatOrderQuantity(item, remainingQuantity(item))
                           : "Complet"}
                     </td>
-                    {detailPriced ? <td>{item.quotedPrice === null ? "-" : formatPrice(item.quotedPrice)}</td> : null}
-                    {detailPriced ? <td>{item.quotedPrice === null ? "-" : formatPrice(item.quotedPrice * item.quantity)}</td> : null}
+                    {detailPriced ? <td>{renderGivenPrice(item)}</td> : null}
+                    {detailPriced ? <td>{item.quotedPrice === null ? "-" : formatPrice(quotedLineTotal(item))}</td> : null}
                     <td>{item.note || "-"}</td>
                   </tr>
                 ))}

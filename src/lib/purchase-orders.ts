@@ -140,11 +140,44 @@ export function normalizePurchaseOrderDraft(draft: PurchaseOrderDraft, products:
 // Prices and documents received for an order
 // ---------------------------------------------------------------------------
 
+export type QuotedPrice = Pick<PurchaseOrderItem, "quotedPrice" | "quotedLotPrice" | "quotedLotSize">;
+type QuotedItem = QuotedPrice & Pick<PurchaseOrderItem, "packLabel" | "packSize" | "unit">;
+
+const NO_PRICE: QuotedPrice = { quotedPrice: null, quotedLotPrice: null, quotedLotSize: null };
+
+/** Stock units in one ordered unit: 500 for a ream of 500, 1 for a piece. */
+export function orderedUnitSize(item: Pick<PurchaseOrderItem, "packSize">) {
+  return item.packSize && item.packSize > 1 ? item.packSize : 1;
+}
+
+/** The price as the supplier gave it: amount, and how many stock units it covers. */
+export function givenPrice(item: QuotedItem): { price: number; size: number } | null {
+  if (item.quotedPrice === null) return null;
+  const ordered = orderedUnitSize(item);
+  // Version 1.6.0 only changes quotedPrice: a lot price that no longer matches it is out of date.
+  if (item.quotedLotPrice !== null && item.quotedLotSize && roundPrice((item.quotedLotPrice / item.quotedLotSize) * ordered) === item.quotedPrice) {
+    return { price: item.quotedLotPrice, size: item.quotedLotSize };
+  }
+  return { price: item.quotedPrice, size: ordered };
+}
+
+/** "Rame de 500", "lot de 12" or "piece". */
+export function priceSizeLabel(item: Pick<PurchaseOrderItem, "packLabel" | "packSize" | "unit">, size: number) {
+  if (size <= 1) return item.unit || "piece";
+  return `${item.packLabel && item.packSize === size ? item.packLabel : "lot"} de ${size}`;
+}
+
+/** Amount of an order line, from the price as given: no rounding of the price per piece. */
+export function quotedLineTotal(item: QuotedItem & Pick<PurchaseOrderItem, "quantity">) {
+  const given = givenPrice(item);
+  return given ? roundPrice((given.price / given.size) * orderedUnits(item)) : 0;
+}
+
 export type CheckedQuote = {
   /** Null when every price was removed. */
   quotedAt: string | null;
   note: string;
-  prices: Array<{ item: PurchaseOrderItem; price: number | null }>;
+  prices: Array<{ item: PurchaseOrderItem } & QuotedPrice>;
   pricedCount: number;
   total: number;
 };
@@ -153,7 +186,7 @@ export type CheckedQuote = {
 export function validatePurchaseOrderQuote(order: PurchaseOrder, draft: PurchaseOrderQuoteDraft): CheckedQuote {
   assertOrderAcceptsQuote(order);
   const itemsById = new Map(order.items.map((item) => [item.id, item]));
-  const typed = new Map<number, number | null>();
+  const typed = new Map<number, QuotedPrice>();
 
   (draft.prices ?? []).forEach((line) => {
     const item = itemsById.get(Number(line.itemId));
@@ -161,18 +194,31 @@ export function validatePurchaseOrderQuote(order: PurchaseOrder, draft: Purchase
       throw new Error("Les articles de ce bon ont change entre-temps. Fermez cette fenetre, rouvrez le bon puis ressaisissez les prix.");
     }
     if (line.price === null || line.price === undefined || String(line.price).trim() === "") {
-      typed.set(item.id, null);
+      typed.set(item.id, NO_PRICE);
       return;
     }
     const price = roundPrice(Number(line.price));
     if (!Number.isFinite(price) || price <= 0) {
       throw new Error(`${item.itemName} : le prix doit etre superieur a zero. Laissez la case vide si vous n'avez pas ce prix.`);
     }
-    typed.set(item.id, price);
+    const ordered = orderedUnitSize(item);
+    const size = line.lotSize === undefined ? ordered : Number(line.lotSize);
+    if (!Number.isInteger(size) || size < 1 || size > 1_000_000) {
+      throw new Error(`${item.itemName} : indiquez combien il y a d'unites dans le lot (nombre entier).`);
+    }
+    typed.set(
+      item.id,
+      size === ordered
+        ? { quotedPrice: price, quotedLotPrice: null, quotedLotSize: null }
+        : { quotedPrice: roundPrice((price / size) * ordered), quotedLotPrice: price, quotedLotSize: size }
+    );
   });
 
-  const prices = order.items.map((item) => ({ item, price: typed.has(item.id) ? (typed.get(item.id) as number | null) : item.quotedPrice }));
-  const pricedCount = prices.filter((line) => line.price !== null).length;
+  const prices = order.items.map((item) => {
+    const { quotedPrice, quotedLotPrice, quotedLotSize } = typed.get(item.id) ?? item;
+    return { item, quotedPrice, quotedLotPrice, quotedLotSize };
+  });
+  const pricedCount = prices.filter((line) => line.quotedPrice !== null).length;
   const quotedAt = String(draft.quotedAt ?? "").trim();
   if (pricedCount > 0 && (!/^\d{4}-\d{2}-\d{2}$/.test(quotedAt) || Number.isNaN(Date.parse(quotedAt)))) {
     throw new Error("Indiquez la date a laquelle vous avez recu les prix.");
@@ -183,7 +229,7 @@ export function validatePurchaseOrderQuote(order: PurchaseOrder, draft: Purchase
     note: String(draft.note ?? "").trim().slice(0, 500),
     prices,
     pricedCount,
-    total: roundPrice(prices.reduce((sum, line) => sum + (line.price ?? 0) * line.item.quantity, 0)),
+    total: roundPrice(prices.reduce((sum, { item, ...price }) => sum + quotedLineTotal({ ...item, ...price }), 0)),
   };
 }
 
@@ -203,7 +249,7 @@ export function quoteSummary(order: Pick<PurchaseOrder, "items">) {
   return {
     pricedCount: priced.length,
     itemCount: order.items.length,
-    total: roundPrice(priced.reduce((sum, item) => sum + Number(item.quotedPrice) * item.quantity, 0)),
+    total: roundPrice(priced.reduce((sum, item) => sum + quotedLineTotal(item), 0)),
   };
 }
 
@@ -215,13 +261,13 @@ export function formatPrice(value: number) {
  * Editing a draft rewrites its lines: the prices already received stay on the same articles
  * (same article, ordered by the same pack).
  */
-export function keptQuotedPrice(previous: PurchaseOrderItem[], item: PurchaseOrderItemDraft): number | null {
+export function keptQuotedPrice(previous: PurchaseOrderItem[], item: PurchaseOrderItemDraft): QuotedPrice {
   const same = previous.find(
     (entry) =>
       (item.productId ? entry.productId === item.productId : !entry.productId && entry.itemName.toLowerCase() === item.itemName.toLowerCase()) &&
       (entry.packSize ?? null) === (item.packSize ?? null)
   );
-  return same?.quotedPrice ?? null;
+  return same ? { quotedPrice: same.quotedPrice, quotedLotPrice: same.quotedLotPrice, quotedLotSize: same.quotedLotSize } : NO_PRICE;
 }
 
 export type PriceHistoryEntry = {
@@ -232,7 +278,8 @@ export type PriceHistoryEntry = {
   reference: string;
   supplier: string;
   date: string;
-  orderedUnit: string;
+  /** What the price covers: "piece", "Rame de 500", "lot de 12". */
+  priceUnit: string;
   price: number;
   /** Price of one stock unit: comparable whatever the pack ordered. */
   unitPrice: number;
@@ -247,9 +294,9 @@ export function buildPriceHistory(orders: PurchaseOrder[]): PriceHistoryEntry[] 
   orders.forEach((order) => {
     if (order.status === "annulee") return;
     order.items.forEach((item) => {
-      if (item.quotedPrice === null) return;
+      const given = givenPrice(item);
+      if (!given) return;
       const articleKey = item.productId ? `p${item.productId}` : `n${item.itemName.toLowerCase()}`;
-      const packSize = item.packSize && item.packSize > 1 ? item.packSize : 1;
       const entry: PriceHistoryEntry = {
         key: `${order.id}-${item.id}`,
         articleKey,
@@ -258,9 +305,9 @@ export function buildPriceHistory(orders: PurchaseOrder[]): PriceHistoryEntry[] 
         reference: order.reference,
         supplier: order.supplier,
         date: order.quotedAt ?? order.createdAt.slice(0, 10),
-        orderedUnit: packSize > 1 ? `${item.packLabel} de ${packSize}` : item.unit || "piece",
-        price: item.quotedPrice,
-        unitPrice: roundPrice(item.quotedPrice / packSize),
+        priceUnit: priceSizeLabel(item, given.size),
+        price: given.price,
+        unitPrice: given.price / given.size,
         unit: item.unit || "piece",
         change: null,
       };

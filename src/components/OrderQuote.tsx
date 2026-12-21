@@ -1,8 +1,17 @@
 import { FormEvent, useMemo, useState } from "react";
 import { prepareOrderFile } from "../lib/order-files";
-import { buildPriceHistory, formatOrderDate, formatOrderQuantity, formatPrice } from "../lib/purchase-orders";
+import {
+  buildPriceHistory,
+  formatOrderDate,
+  formatOrderQuantity,
+  formatPrice,
+  givenPrice,
+  orderedUnits,
+  orderedUnitSize,
+  priceSizeLabel,
+} from "../lib/purchase-orders";
 import { repository } from "../lib/repository";
-import type { PurchaseOrder, PurchaseOrderFile } from "../types";
+import type { Product, PurchaseOrder, PurchaseOrderFile, PurchaseOrderItem } from "../types";
 import { EmptyState, Modal } from "./ui";
 
 function localToday() {
@@ -18,22 +27,33 @@ function messageOf(error: unknown, fallback: string) {
   return error instanceof Error ? error.message : fallback;
 }
 
+/** Price being typed: the amount, and whether it is for one piece, a known lot, or a lot of another size. */
+type PriceLine = { price: string; size: string; otherLot: boolean };
+
 /** Prices received for an order: one price per article, the day, a remark and the documents. */
 export function OrderQuoteModal({
   order,
   orders,
+  products,
   onOrdersChange,
   onClose,
   onSaved,
 }: {
   order: PurchaseOrder;
   orders: PurchaseOrder[];
+  products: Product[];
   onOrdersChange: (orders: PurchaseOrder[]) => void;
   onClose: () => void;
   onSaved: (message: string) => void;
 }) {
-  const [prices, setPrices] = useState<Record<number, string>>(() =>
-    Object.fromEntries(order.items.map((item) => [item.id, item.quotedPrice === null ? "" : String(item.quotedPrice)]))
+  const [lines, setLines] = useState<Record<number, PriceLine>>(() =>
+    Object.fromEntries(
+      order.items.map((item) => {
+        const given = givenPrice(item);
+        const size = given?.size ?? orderedUnitSize(item);
+        return [item.id, { price: given ? String(given.price) : "", size: String(size), otherLot: !knownSizes(item).some((entry) => entry.size === size) }];
+      })
+    )
   );
   const [quotedAt, setQuotedAt] = useState(order.quotedAt ?? localToday());
   const [note, setNote] = useState(order.quoteNote);
@@ -51,12 +71,34 @@ export function OrderQuoteModal({
     return latest;
   }, [orders, order.id]);
 
-  const total = order.items.reduce((sum, item) => sum + (Number(prices[item.id]) || 0) * item.quantity, 0);
+  /** The piece, then the lot ordered and the lot set on the product. */
+  function knownSizes(item: PurchaseOrderItem) {
+    const sizes = [{ size: 1, label: priceSizeLabel(item, 1) }];
+    if (orderedUnitSize(item) > 1) sizes.push({ size: orderedUnitSize(item), label: priceSizeLabel(item, orderedUnitSize(item)) });
+    const product = products.find((entry) => entry.id === item.productId);
+    const packSize = Number(product?.packSize);
+    if (product?.packLabel && packSize > 1 && !sizes.some((entry) => entry.size === packSize)) {
+      sizes.push({ size: packSize, label: `${product.packLabel} de ${packSize}` });
+    }
+    return sizes;
+  }
+
+  function updateLine(itemId: number, changes: Partial<PriceLine>) {
+    setLines((current) => ({ ...current, [itemId]: { ...current[itemId], ...changes } }));
+  }
+
+  function lineAmount(item: PurchaseOrderItem) {
+    const price = Number(lines[item.id].price);
+    const size = Number(lines[item.id].size);
+    return price > 0 && size >= 1 ? Math.round((price / size) * orderedUnits(item) * 100) / 100 : 0;
+  }
+
+  const total = order.items.reduce((sum, item) => sum + lineAmount(item), 0);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
-    const hasPrices = order.items.some((item) => (prices[item.id] ?? "").trim() !== "");
+    const hasPrices = order.items.some((item) => lines[item.id].price.trim() !== "");
     const hadPrices = order.items.some((item) => item.quotedPrice !== null);
     if (!hasPrices && !hadPrices && files.length === 0) {
       setError("Saisissez au moins un prix ou joignez un document.");
@@ -70,7 +112,11 @@ export function OrderQuoteModal({
             orderId: order.id,
             quotedAt,
             note,
-            prices: order.items.map((item) => ({ itemId: item.id, price: (prices[item.id] ?? "").trim() === "" ? null : Number(prices[item.id]) })),
+            prices: order.items.map((item) => ({
+              itemId: item.id,
+              price: lines[item.id].price.trim() === "" ? null : Number(lines[item.id].price),
+              lotSize: Number(lines[item.id].size),
+            })),
           })
         );
       }
@@ -91,7 +137,8 @@ export function OrderQuoteModal({
     <Modal title={`Prix recus - ${order.reference}`} onClose={() => !busy && onClose()} size="large">
       <form className="sales-form-modern" onSubmit={(event) => void handleSubmit(event)}>
         <p className="orders-help">
-          Recopiez les prix donnes par {order.supplier}. Laissez vide un article sans prix. Le stock et vos prix d'achat ne changent pas
+          Recopiez les prix donnes par {order.supplier}. Choisissez pour chaque article si le prix est donne a la piece ou au lot. Laissez vide un
+          article sans prix. Le stock et vos prix d'achat ne changent pas
           maintenant : ils changent a la reception.
         </p>
         <div className="sales-form-row">
@@ -110,22 +157,25 @@ export function OrderQuoteModal({
               <tr>
                 <th>Article</th>
                 <th>Commande</th>
-                <th>Prix unitaire (FC)</th>
+                <th>Prix recu (FC)</th>
+                <th>Prix donne par</th>
                 <th>Montant</th>
               </tr>
             </thead>
             <tbody>
               {order.items.map((item) => {
                 const last = lastPrices.get(item.productId ? `p${item.productId}` : `n${item.itemName.toLowerCase()}`);
-                const packSize = item.packSize && item.packSize > 1 ? item.packSize : 1;
-                const price = Number(prices[item.id]) || 0;
+                const line = lines[item.id];
+                const size = Number(line.size) >= 1 ? Number(line.size) : 1;
+                const sizes = knownSizes(item);
+                const amount = lineAmount(item);
                 return (
                   <tr key={item.id}>
                     <td>
                       <strong>{item.itemName}</strong>
                       {last ? (
                         <small className="orders-muted">
-                          Dernier prix : {formatPrice(Math.round(last.unitPrice * packSize * 100) / 100)} chez {last.supplier}, le {formatOrderDate(last.date)}
+                          Dernier prix : {formatPrice(last.unitPrice * size)} par {sizes.find((entry) => entry.size === size)?.label ?? `lot de ${size}`} chez {last.supplier}, le {formatOrderDate(last.date)}
                         </small>
                       ) : null}
                     </td>
@@ -136,28 +186,62 @@ export function OrderQuoteModal({
                           type="number"
                           min={0}
                           step="any"
-                          value={prices[item.id] ?? ""}
-                          onChange={(event) => setPrices((current) => ({ ...current, [item.id]: event.target.value }))}
+                          value={line.price}
+                          onChange={(event) => updateLine(item.id, { price: event.target.value })}
                           aria-label={`Prix de ${item.itemName}`}
                         />
-                        <span>par {packSize > 1 ? item.packLabel : item.unit || "piece"}</span>
                       </div>
                     </td>
-                    <td>{price > 0 ? formatPrice(price * item.quantity) : "-"}</td>
+                    <td>
+                      <div className="orders-qty-cell">
+                        <select
+                          value={line.otherLot ? "other" : line.size}
+                          onChange={(event) =>
+                            updateLine(item.id, event.target.value === "other" ? { otherLot: true, size: "" } : { otherLot: false, size: event.target.value })
+                          }
+                          aria-label={`Prix de ${item.itemName} donne par`}
+                        >
+                          {sizes.map((entry) => (
+                            <option key={entry.size} value={entry.size}>
+                              {entry.label}
+                            </option>
+                          ))}
+                          <option value="other">{sizes.length > 1 ? "Autre lot..." : "Lot de..."}</option>
+                        </select>
+                        {line.otherLot ? (
+                          <input
+                            type="number"
+                            min={2}
+                            step={1}
+                            value={line.size}
+                            onChange={(event) => updateLine(item.id, { size: event.target.value })}
+                            placeholder="Combien ?"
+                            required={line.price.trim() !== ""}
+                            aria-label={`Nombre d'unites dans le lot de ${item.itemName}`}
+                          />
+                        ) : null}
+                      </div>
+                      {amount > 0 && size > 1 ? (
+                        <small className="orders-muted">
+                          = {formatPrice(Number(line.price) / size)} par {item.unit || "piece"}
+                        </small>
+                      ) : null}
+                    </td>
+                    <td>{amount > 0 ? formatPrice(amount) : "-"}</td>
                   </tr>
                 );
               })}
             </tbody>
             <tfoot>
               <tr>
-                <th colSpan={3}>Total</th>
+                <th colSpan={4}>Total</th>
                 <th>{formatPrice(total)}</th>
               </tr>
             </tfoot>
           </table>
         </div>
         <label>
-          Joindre la reponse recue (photo, capture WhatsApp ou PDF, 10 Mo maximum)
+          Photo ou PDF de la reponse (facultatif : vous pouvez enregistrer sans, et l'ajouter plus tard)
           <input
             type="file"
             accept="image/*,application/pdf"
@@ -313,7 +397,7 @@ export function PriceHistoryPanel({ orders, onOpenOrder }: { orders: PurchaseOrd
                       <td>{entry.supplier}</td>
                       <td>
                         {formatPrice(entry.price)}
-                        <small className="orders-muted">par {entry.orderedUnit}</small>
+                        <small className="orders-muted">par {entry.priceUnit}</small>
                       </td>
                       <td>
                         {formatPrice(entry.unitPrice)}

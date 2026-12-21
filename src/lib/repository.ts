@@ -539,6 +539,8 @@ type SupabasePurchaseOrderItemRow = {
   quantity: number;
   quantity_received: number | null;
   quoted_price: number | null;
+  quoted_lot_price: number | null;
+  quoted_lot_size: number | null;
   note: string | null;
   product?: { code: string | null } | Array<{ code: string | null }> | null;
 };
@@ -571,10 +573,10 @@ type SupabasePurchaseOrderRow = {
 const SUPABASE_PURCHASE_ORDER_COLUMNS =
   "id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, user:users(full_name), " +
   "files:purchase_order_files(id, file_name, mime_type, size_bytes, storage_path, added_at, user:users(full_name)), " +
-  "items:purchase_order_items(id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, quoted_price, note, product:products(code))";
+  "items:purchase_order_items(id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, quoted_price, quoted_lot_price, quoted_lot_size, note, product:products(code))";
 
 const PURCHASE_ORDER_MIGRATION_HINT =
-  "Supabase n'est pas a jour pour les commandes : executez database/supabase-commandes-migration.sql puis database/supabase-prix-commandes-migration.sql dans Supabase > SQL Editor.";
+  "Supabase n'est pas a jour pour les commandes : executez database/supabase-commandes-migration.sql, database/supabase-prix-commandes-migration.sql puis database/supabase-prix-par-lot-migration.sql dans Supabase > SQL Editor.";
 
 function mapSupabasePurchaseOrder(row: SupabasePurchaseOrderRow): PurchaseOrder {
   return {
@@ -615,6 +617,8 @@ function mapSupabasePurchaseOrder(row: SupabasePurchaseOrderRow): PurchaseOrder 
         quantity: Number(item.quantity),
         quantityReceived: Number(item.quantity_received ?? 0),
         quotedPrice: item.quoted_price === null ? null : Number(item.quoted_price),
+        quotedLotPrice: item.quoted_lot_price === null ? null : Number(item.quoted_lot_price),
+        quotedLotSize: item.quoted_lot_size === null ? null : Number(item.quoted_lot_size),
         note: item.note ?? "",
       })),
   };
@@ -4135,7 +4139,9 @@ export const repository = {
     }
 
     const itemsResult = await client.from("purchase_order_items").insert(
-      order.items.map((item) => ({
+      order.items.map((item) => {
+        const kept = keptQuotedPrice(previousItems, item);
+        return {
         order_id: orderId,
         product_id: item.productId,
         item_name: item.itemName,
@@ -4145,8 +4151,11 @@ export const repository = {
         quantity: item.quantity,
         quantity_received: 0,
         note: item.note || null,
-        quoted_price: keptQuotedPrice(previousItems, item),
-      }))
+        quoted_price: kept.quotedPrice,
+        quoted_lot_price: kept.quotedLotPrice,
+        quoted_lot_size: kept.quotedLotSize,
+        };
+      })
     );
     ensureData(itemsResult.data ?? [], itemsResult.error);
 
@@ -4335,9 +4344,12 @@ export const repository = {
     const order = await getSupabasePurchaseOrder(draft.orderId);
     const quote = validatePurchaseOrderQuote(order, draft);
 
-    for (const line of quote.prices) {
-      if (line.price === line.item.quotedPrice) continue;
-      const itemResult = await client.from("purchase_order_items").update({ quoted_price: line.price }).eq("id", line.item.id);
+    for (const { item, ...line } of quote.prices) {
+      if (line.quotedPrice === item.quotedPrice && line.quotedLotPrice === item.quotedLotPrice && line.quotedLotSize === item.quotedLotSize) continue;
+      const itemResult = await client
+        .from("purchase_order_items")
+        .update({ quoted_price: line.quotedPrice, quoted_lot_price: line.quotedLotPrice, quoted_lot_size: line.quotedLotSize })
+        .eq("id", item.id);
       ensureData(itemResult.data ?? [], itemResult.error);
     }
     const orderResult = await client

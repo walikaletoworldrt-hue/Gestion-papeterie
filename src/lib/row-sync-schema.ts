@@ -98,7 +98,7 @@ export const ROW_SYNC_SCHEMA: RowSyncTableSchema[] = [
   },
   {
     table: "purchase_order_items",
-    columns: ["item_name", "unit", "pack_label", "pack_size", "quantity", "quantity_received", "note", "quoted_price"],
+    columns: ["item_name", "unit", "pack_label", "pack_size", "quantity", "quantity_received", "note", "quoted_price", "quoted_lot_price", "quoted_lot_size"],
     references: { order_id: "purchase_orders", product_id: "products" },
   },
   {

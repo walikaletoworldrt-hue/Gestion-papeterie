@@ -344,6 +344,9 @@ export type PurchaseOrderItem = {
   quantityReceived: number;
   /** Price given by the supplier for one ordered unit (one pack when ordered by the pack). Null = no price yet. */
   quotedPrice: number | null;
+  /** Price exactly as given, when it was not for the ordered unit: quotedLotPrice for quotedLotSize stock units. */
+  quotedLotPrice: number | null;
+  quotedLotSize: number | null;
   note: string;
 };
 
@@ -383,8 +386,8 @@ export type PurchaseOrderQuoteDraft = {
   orderId: number;
   quotedAt: string;
   note: string;
-  /** Price of one ordered unit; null = no price for this article. */
-  prices: Array<{ itemId: number; price: number | null }>;
+  /** Price of lotSize stock units (1 = the piece; left out = one ordered unit); null = no price for this article. */
+  prices: Array<{ itemId: number; price: number | null; lotSize?: number }>;
 };
 
 export type PurchaseOrderFileDraft = {

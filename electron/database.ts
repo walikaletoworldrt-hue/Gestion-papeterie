@@ -294,6 +294,8 @@ type PurchaseOrderItemRow = {
   quantity: number;
   quantity_received: number | null;
   quoted_price: number | null;
+  quoted_lot_price: number | null;
+  quoted_lot_size: number | null;
   note: string | null;
 };
 
@@ -844,13 +846,16 @@ export class LocalDatabase {
 
     const hasColumn = (table: string, column: string) =>
       (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((entry) => entry.name === column);
-    if (!hasColumn("purchase_order_items", "quoted_price")) {
+    const missingColumns = [
+      ["purchase_orders", "quoted_at", "TEXT"],
+      ["purchase_orders", "quote_note", "TEXT"],
+      ["purchase_order_items", "quoted_price", "REAL"],
+      ["purchase_order_items", "quoted_lot_price", "REAL"],
+      ["purchase_order_items", "quoted_lot_size", "INTEGER"],
+    ].filter(([table, column]) => !hasColumn(table, column));
+    if (missingColumns.length > 0) {
       this.db.transaction(() => {
-        this.db.exec(`
-          ALTER TABLE purchase_orders ADD COLUMN quoted_at TEXT;
-          ALTER TABLE purchase_orders ADD COLUMN quote_note TEXT;
-          ALTER TABLE purchase_order_items ADD COLUMN quoted_price REAL;
-        `);
+        missingColumns.forEach(([table, column, type]) => this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`));
         // The previous version may already have received orders priced on another PC, without their prices.
         // Read the cloud from the start once, or these prices would be missing here (then erased everywhere).
         const syncedBefore = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'row_sync_state'").get();
@@ -1673,7 +1678,7 @@ export class LocalDatabase {
     const items = this.db
       .prepare(`
         SELECT poi.id, poi.order_id, poi.product_id, p.code AS product_code, poi.item_name, poi.unit, poi.pack_label,
-               poi.pack_size, poi.quantity, poi.quantity_received, poi.quoted_price, poi.note
+               poi.pack_size, poi.quantity, poi.quantity_received, poi.quoted_price, poi.quoted_lot_price, poi.quoted_lot_size, poi.note
         FROM purchase_order_items poi
         LEFT JOIN products p ON p.id = poi.product_id
         ORDER BY poi.id ASC
@@ -1729,6 +1734,8 @@ export class LocalDatabase {
         quantity: Number(item.quantity),
         quantityReceived: Number(item.quantity_received ?? 0),
         quotedPrice: item.quoted_price === null ? null : Number(item.quoted_price),
+        quotedLotPrice: item.quoted_lot_price === null ? null : Number(item.quoted_lot_price),
+        quotedLotSize: item.quoted_lot_size === null ? null : Number(item.quoted_lot_size),
         note: item.note ?? "",
       })),
     }));
@@ -1773,12 +1780,16 @@ export class LocalDatabase {
       }
 
       const insertItem = this.db.prepare(`
-        INSERT INTO purchase_order_items (order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note, quoted_price)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        INSERT INTO purchase_order_items (order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note, quoted_price, quoted_lot_price, quoted_lot_size)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
       `);
-      order.items.forEach((item) =>
-        insertItem.run(orderId, item.productId, item.itemName, item.unit, item.packLabel, item.packSize, item.quantity, item.note || null, keptQuotedPrice(previousItems, item))
-      );
+      order.items.forEach((item) => {
+        const kept = keptQuotedPrice(previousItems, item);
+        insertItem.run(
+          orderId, item.productId, item.itemName, item.unit, item.packLabel, item.packSize, item.quantity, item.note || null,
+          kept.quotedPrice, kept.quotedLotPrice, kept.quotedLotSize
+        );
+      });
 
       this.logAction(
         userId,
@@ -1903,8 +1914,13 @@ export class LocalDatabase {
     const quote = validatePurchaseOrderQuote(order, draft);
 
     this.db.transaction(() => {
-      const updateItem = this.db.prepare("UPDATE purchase_order_items SET quoted_price = ? WHERE id = ?");
-      quote.prices.filter((line) => line.price !== line.item.quotedPrice).forEach((line) => updateItem.run(line.price, line.item.id));
+      const updateItem = this.db.prepare("UPDATE purchase_order_items SET quoted_price = ?, quoted_lot_price = ?, quoted_lot_size = ? WHERE id = ?");
+      quote.prices
+        .filter(
+          ({ item, ...line }) =>
+            line.quotedPrice !== item.quotedPrice || line.quotedLotPrice !== item.quotedLotPrice || line.quotedLotSize !== item.quotedLotSize
+        )
+        .forEach((line) => updateItem.run(line.quotedPrice, line.quotedLotPrice, line.quotedLotSize, line.item.id));
       this.db
         .prepare("UPDATE purchase_orders SET quoted_at = ?, quote_note = ? WHERE id = ?")
         .run(quote.quotedAt, quote.note || null, order.id);
@@ -2232,7 +2248,7 @@ export class LocalDatabase {
       sales: this.db.prepare("SELECT id, reference, client_id, sold_at, total_amount, payment_method, cycle_id, NULL as user_id, amount_paid, due_date FROM sales ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       debtPayments: this.db.prepare("SELECT id, sale_id, amount, paid_at, payment_method, note, NULL as user_id FROM debt_payments ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       purchaseOrders: this.db.prepare("SELECT id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, NULL as user_id FROM purchase_orders ORDER BY id ASC").all() as Array<Record<string, unknown>>,
-      purchaseOrderItems: this.db.prepare("SELECT id, order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note, quoted_price FROM purchase_order_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
+      purchaseOrderItems: this.db.prepare("SELECT id, order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note, quoted_price, quoted_lot_price, quoted_lot_size FROM purchase_order_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       purchaseOrderFiles: this.db.prepare("SELECT id, order_id, file_name, mime_type, size_bytes, storage_path, added_at, NULL as user_id FROM purchase_order_files ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       saleItems: this.db.prepare("SELECT id, sale_id, product_id, quantity, unit_price, line_total, pack_label, pack_count, pack_size FROM sale_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       saleServiceItems: this.db.prepare("SELECT id, sale_id, service_id, quantity, unit_price, line_total FROM sale_service_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
@@ -2340,8 +2356,8 @@ export class LocalDatabase {
         VALUES (@id, @order_id, @file_name, @mime_type, @size_bytes, @storage_path, @added_at, @user_id)
       `);
       const insertPurchaseOrderItems = this.db.prepare(`
-        INSERT INTO purchase_order_items (id, order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note, quoted_price)
-        VALUES (@id, @order_id, @product_id, @item_name, @unit, @pack_label, @pack_size, @quantity, @quantity_received, @note, @quoted_price)
+        INSERT INTO purchase_order_items (id, order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note, quoted_price, quoted_lot_price, quoted_lot_size)
+        VALUES (@id, @order_id, @product_id, @item_name, @unit, @pack_label, @pack_size, @quantity, @quantity_received, @note, @quoted_price, @quoted_lot_price, @quoted_lot_size)
       `);
       const insertSaleItems = this.db.prepare(`
         INSERT INTO sale_items (id, sale_id, product_id, quantity, unit_price, line_total, pack_label, pack_count, pack_size)
