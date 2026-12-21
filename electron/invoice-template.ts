@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { SaleDetail } from "../src/types";
-import { COMPANY_ID_NAT, COMPANY_RCCM } from "../src/lib/company";
+import type { DocumentMarks, SaleDetail } from "../src/types";
+import { DOCUMENT_MARKS_CSS, documentMarksHtml, NO_DOCUMENT_MARKS } from "../src/lib/document-marks";
+import { COMPANY_ID_NAT, COMPANY_NAME, COMPANY_RCCM } from "../src/lib/company";
 import { creditDocumentLines, paymentMethodLabel } from "../src/lib/credit";
 import { saleLineDisplay } from "../src/lib/packaging";
 
@@ -48,7 +49,7 @@ function buildToolbar(format: InvoiceFormat) {
   `;
 }
 
-function buildA4Markup(sale: SaleDetail, logoDataUri: string) {
+function buildA4Markup(sale: SaleDetail, logoDataUri: string, marks: DocumentMarks) {
   const rows = sale.items
     .map(
       (item) => `
@@ -66,9 +67,9 @@ function buildA4Markup(sale: SaleDetail, logoDataUri: string) {
     <div class="sheet invoice-sheet">
       <div class="header">
         <div class="brand">
-          <img src="${logoDataUri}" alt="Walikale to World Tech Adapt Hub" />
+          <img src="${logoDataUri}" alt="${COMPANY_NAME}" />
           <div>
-            <h1>Walikale Papeterie</h1>
+            <h1>${COMPANY_NAME}</h1>
             <div class="company-meta">
               <p><strong>N° RCCM :</strong> ${COMPANY_RCCM}</p>
               <p><strong>Id. Nat :</strong> ${COMPANY_ID_NAT}</p>
@@ -125,11 +126,16 @@ function buildA4Markup(sale: SaleDetail, logoDataUri: string) {
           .join("")}
       </div>
 
+      <div class="invoice-signature">
+        ${documentMarksHtml(marks)}
+        <p>Pour ${COMPANY_NAME}</p>
+      </div>
+
       <div class="footer">
         <p>Adresse : Q.CampTP, Avenue Kuya, route vers MUBI en face du Bureau PAM</p>
         <p>E-mail : walikaletoworld.rt@gmail.com</p>
         <div class="thank-you">
-          Walikale to World vous remercie pour votre achat.
+          ${COMPANY_NAME} vous remercie pour votre achat.
         </div>
       </div>
     </div>
@@ -154,8 +160,8 @@ function buildReceiptMarkup(sale: SaleDetail, logoDataUri: string) {
   return `
     <div class="sheet receipt-sheet">
       <div class="receipt-header">
-        ${logoDataUri ? `<img class="receipt-logo" src="${logoDataUri}" alt="Walikale to World Tech Adapt Hub" />` : ""}
-        <h1>Walikale Papeterie</h1>
+        ${logoDataUri ? `<img class="receipt-logo" src="${logoDataUri}" alt="${COMPANY_NAME}" />` : ""}
+        <h1>${COMPANY_NAME}</h1>
         <p>Q.CampTP, Avenue Kuya, route vers MUBI</p>
         <p>En face du Bureau PAM</p>
         <p>+243 812681339</p>
@@ -196,7 +202,7 @@ function buildReceiptMarkup(sale: SaleDetail, logoDataUri: string) {
 
       <div class="receipt-footer">
         <p>Merci pour votre achat.</p>
-        <p>Walikale to World Tech Adapt Hub</p>
+        <p>${COMPANY_NAME}</p>
       </div>
     </div>
   `;
@@ -208,12 +214,13 @@ export function buildInvoiceHtml(
   options?: {
     interactive?: boolean;
     format?: InvoiceFormat;
+    marks?: DocumentMarks;
   }
 ) {
   const format = options?.format ?? "a4";
   const logoDataUri = getLogoDataUri(appRoot);
   const toolbar = options?.interactive ? buildToolbar(format) : "";
-  const markup = format === "receipt80mm" ? buildReceiptMarkup(sale, logoDataUri) : buildA4Markup(sale, logoDataUri);
+  const markup = format === "receipt80mm" ? buildReceiptMarkup(sale, logoDataUri) : buildA4Markup(sale, logoDataUri, options?.marks ?? NO_DOCUMENT_MARKS);
 
   return `
     <!DOCTYPE html>
@@ -387,6 +394,9 @@ export function buildInvoiceHtml(
             color: #b42318;
             font-size: 15px;
           }
+          .invoice-signature { width: 72mm; margin: 14px 0 0 auto; text-align: center; break-inside: avoid; }
+          .invoice-signature p { margin: 0; padding-top: 5px; border-top: 1px solid #8aa4c4; color: #4e647f; font-size: 12px; }
+          ${DOCUMENT_MARKS_CSS}
           .footer {
             margin-top: 14px;
             padding-top: 10px;

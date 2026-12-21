@@ -178,7 +178,7 @@ async function fetchSince<T>(client: SupabaseClient, table: string, columns: str
       .limit(PAGE_SIZE);
     if (result.error) {
       const hint = /does not exist|schema cache|could not find/i.test(result.error.message)
-        ? " Supabase n'est pas a jour : executez les migrations du dossier database (supabase-credit-migration.sql, supabase-vente-en-gros-migration.sql, supabase-commandes-migration.sql, supabase-prix-commandes-migration.sql puis supabase-prix-par-lot-migration.sql) dans Supabase > SQL Editor."
+        ? " Supabase n'est pas a jour : executez les migrations du dossier database (supabase-credit-migration.sql, supabase-vente-en-gros-migration.sql, supabase-commandes-migration.sql, supabase-prix-commandes-migration.sql, supabase-prix-par-lot-migration.sql puis supabase-proformas-migration.sql) dans Supabase > SQL Editor."
         : "";
       throw new Error(`Lecture de ${table} impossible : ${result.error.message}${hint}`);
     }
@@ -365,6 +365,7 @@ const REQUIRED_REFERENCES: Record<string, string[]> = {
   debt_payments: ["sales"],
   purchase_order_items: ["purchase_orders"],
   purchase_order_files: ["purchase_orders"],
+  proforma_items: ["proformas"],
   cybercafe_sales: ["cybercafe_tariffs"],
   stock_movements: ["products"],
 };

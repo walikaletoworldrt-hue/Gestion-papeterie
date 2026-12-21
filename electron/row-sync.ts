@@ -322,10 +322,27 @@ export function applyRemoteChanges(
   const localWins = (local: LocalRow, remoteModifiedAt: unknown) =>
     local.dirty === 1 && toTime(local.modified_at) + offset > toTime(remoteModifiedAt);
 
+  // Rows deleted here whose deletion is not sent yet: the cloud still has them, they must not come back.
+  const deletedHere = new Map(
+    (
+      db.prepare("SELECT table_name, uid, deleted_at FROM row_sync_tombstones WHERE pushed = 0").all() as Array<{
+        table_name: string;
+        uid: string;
+        deleted_at: string;
+      }>
+    ).map((row) => [`${row.table_name}:${row.uid}`, toTime(row.deleted_at) + offset])
+  );
+
   withRemoteChangesApplied(db, () => {
     db.transaction(() => {
       ROW_SYNC_SCHEMA.forEach((schema) => {
         (changes.rows[schema.table] ?? []).forEach((remote) => {
+          const deletedAt = deletedHere.get(`${schema.table}:${remote.uid}`);
+          if (schema.table !== "users" && deletedAt !== undefined && deletedAt > toTime(remote.modified_at)) {
+            result.keptLocal += 1;
+            return;
+          }
+
           const values: Record<string, unknown> = {};
           schema.columns.forEach((column) => {
             values[column] = toLocalValue(remote[column]);

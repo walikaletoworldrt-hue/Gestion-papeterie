@@ -8,3 +8,8 @@ release-fix-3/
 .env.local
 .env
 *.tsbuildinfo
+# Signature et cachet : jamais dans le depot
+/*signature*.*
+/*Signature*.*
+/*cachet*.*
+/*Cachet*.*

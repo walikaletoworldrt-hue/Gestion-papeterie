@@ -108,6 +108,17 @@ export const ROW_SYNC_SCHEMA: RowSyncTableSchema[] = [
     naturalKeys: ["storage_path"],
   },
   {
+    table: "proformas",
+    columns: ["reference", "client_name", "client_phone", "valid_until", "note", "created_at"],
+    references: { user_id: "users" },
+    naturalKeys: ["reference"],
+  },
+  {
+    table: "proforma_items",
+    columns: ["item_name", "unit", "pack_label", "pack_size", "quantity", "unit_price"],
+    references: { proforma_id: "proformas", product_id: "products", service_id: "services" },
+  },
+  {
     table: "cybercafe_sales",
     columns: ["quantity", "unit_price", "total_amount", "sold_at", "payment_method", "note"],
     references: { tariff_id: "cybercafe_tariffs", user_id: "users" },

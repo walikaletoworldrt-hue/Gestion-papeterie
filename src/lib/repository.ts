@@ -1,5 +1,21 @@
 import { createClient } from "@supabase/supabase-js";
 import { hasSupabaseConfig, supabase } from "./supabase";
+import {
+  assertDocumentMark,
+  DOCUMENT_MARK_LABELS,
+  DOCUMENT_MARKS_CSS,
+  documentMarksHtml,
+  isDocumentMarkImage,
+  NO_DOCUMENT_MARKS,
+} from "./document-marks";
+import { documentMarksErrorMessage, syncDocumentMarks } from "./document-marks-sync";
+import {
+  buildProformaReference,
+  canPriceAndDeleteProformas,
+  normalizeProformaDraft,
+  proformaReferencePrefix,
+  proformaTotal,
+} from "./proformas";
 import { downloadOrderFile, removeOrderFiles, transferOrderFiles, uploadOrderFile } from "./order-files";
 import { runRowSync } from "./row-sync-engine";
 import {
@@ -21,7 +37,7 @@ import {
   paymentMethodLabel,
 } from "./credit";
 import { mergeSaleLines, normalizePackSettings, resolveSaleLine, saleLineDisplay, summarizeSaleLines, unitsRequestedByProduct } from "./packaging";
-import { COMPANY_ID_NAT, COMPANY_LEGAL_LINE, COMPANY_RCCM } from "./company";
+import { COMPANY_ID_NAT, COMPANY_LEGAL_LINE, COMPANY_NAME, COMPANY_RCCM } from "./company";
 import { displayAuditPlatform, isOfflineAuditPlatform } from "./audit-source";
 import {
   assertOrderAcceptsQuote,
@@ -47,6 +63,10 @@ import {
 import type {
   DebtPayment,
   DebtPaymentDraft,
+  DocumentMarkKind,
+  DocumentMarks,
+  Proforma,
+  ProformaDraft,
   PurchaseOrder,
   PurchaseOrderDraft,
   PurchaseOrderFile,
@@ -637,6 +657,65 @@ async function listSupabasePurchaseOrders(): Promise<PurchaseOrder[]> {
   return (ensureData(result.data, result.error) as unknown as SupabasePurchaseOrderRow[]).map(mapSupabasePurchaseOrder);
 }
 
+type SupabaseProformaRow = {
+  id: number;
+  reference: string;
+  client_name: string;
+  client_phone: string | null;
+  valid_until: string | null;
+  note: string | null;
+  created_at: string;
+  user?: { full_name: string | null } | Array<{ full_name: string | null }> | null;
+  items?: Array<{
+    id: number;
+    product_id: number | null;
+    service_id: number | null;
+    item_name: string;
+    unit: string;
+    pack_label: string | null;
+    pack_size: number | null;
+    quantity: number;
+    unit_price: number;
+  }> | null;
+};
+
+async function listSupabaseProformas(): Promise<Proforma[]> {
+  const result = await getSupabaseClient()
+    .from("proformas")
+    .select(
+      "id, reference, client_name, client_phone, valid_until, note, created_at, user:users(full_name), " +
+        "items:proforma_items(id, product_id, service_id, item_name, unit, pack_label, pack_size, quantity, unit_price)"
+    )
+    .order("created_at", { ascending: false })
+    .order("id", { ascending: false });
+  if (result.error && /does not exist|schema cache|could not find/i.test(result.error.message)) {
+    throw new Error("Supabase n'est pas a jour pour les proformas : executez database/supabase-proformas-migration.sql dans Supabase > SQL Editor.");
+  }
+  return (ensureData(result.data, result.error) as unknown as SupabaseProformaRow[]).map((row) => ({
+    id: row.id,
+    reference: row.reference,
+    clientName: row.client_name,
+    clientPhone: row.client_phone ?? "",
+    validUntil: row.valid_until,
+    note: row.note ?? "",
+    createdAt: row.created_at,
+    userName: relationFirst(row.user)?.full_name ?? "",
+    items: [...(row.items ?? [])]
+      .sort((left, right) => left.id - right.id)
+      .map((item) => ({
+        id: item.id,
+        productId: item.product_id,
+        serviceId: item.service_id,
+        itemName: item.item_name,
+        unit: item.unit,
+        packLabel: item.pack_label,
+        packSize: item.pack_size,
+        quantity: Number(item.quantity),
+        unitPrice: Number(item.unit_price),
+      })),
+  }));
+}
+
 async function getSupabasePurchaseOrder(orderId: number) {
   const order = (await listSupabasePurchaseOrders()).find((entry) => entry.id === orderId);
   if (!order) {
@@ -1149,7 +1228,7 @@ function getBrowserBrandLogoSrc() {
   return logo?.src ?? "";
 }
 
-function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "receipt") {
+function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "receipt", marks: DocumentMarks) {
   const logoSrc = getBrowserBrandLogoSrc();
   const creditLinesHtml = creditDocumentLines(sale)
     .map(
@@ -1197,8 +1276,8 @@ function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "rec
       ? `
         <div class="receipt-sheet">
           <div class="receipt-head">
-            ${logoSrc ? `<img class="receipt-logo" src="${logoSrc}" alt="Walikale to World" />` : ""}
-            <h1>Walikale Papeterie</h1>
+            ${logoSrc ? `<img class="receipt-logo" src="${logoSrc}" alt="${COMPANY_NAME}" />` : ""}
+            <h1>${COMPANY_NAME}</h1>
             <p>Gestion des stocks</p>
             <p>RCCM : ${COMPANY_RCCM}</p>
             <p>Id. Nat : ${COMPANY_ID_NAT}</p>
@@ -1221,10 +1300,10 @@ function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "rec
         <div class="invoice-sheet">
           <div class="invoice-head">
             <div class="invoice-brand">
-              ${logoSrc ? `<img class="invoice-logo" src="${logoSrc}" alt="Walikale to World" />` : ""}
+              ${logoSrc ? `<img class="invoice-logo" src="${logoSrc}" alt="${COMPANY_NAME}" />` : ""}
               <div class="invoice-brand-copy">
                 <p class="invoice-kicker">Facture client</p>
-                <h1>Walikale Papeterie</h1>
+                <h1>${COMPANY_NAME}</h1>
                 <p>Gestion des stocks et ventes</p>
                 <p>${COMPANY_LEGAL_LINE}</p>
               </div>
@@ -1257,6 +1336,10 @@ function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "rec
             <strong>${formatCurrency(sale.amount)}</strong>
           </div>
           ${creditLinesHtml}
+          <div class="invoice-signature">
+            ${documentMarksHtml(marks)}
+            <p>Pour ${COMPANY_NAME}</p>
+          </div>
           <div class="invoice-footer">
             <p>${COMPANY_LEGAL_LINE}</p>
             <p>E-mail : walikaletoworld.rt@gmail.com</p>
@@ -1402,6 +1485,9 @@ function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "rec
             font-size: 17px;
             font-weight: 700;
           }
+          .invoice-signature { width: 72mm; margin: 14px 0 0 auto; text-align: center; break-inside: avoid; }
+          .invoice-signature p { margin: 0; padding-top: 5px; border-top: 1px solid #8aa4c4; color: #4e647f; font-size: 12px; }
+          ${DOCUMENT_MARKS_CSS}
           .invoice-footer {
             margin-top: 16px;
             padding-top: 12px;
@@ -1495,7 +1581,7 @@ function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "rec
   `;
 }
 
-function printBrowserSaleDocument(sale: SaleDetail, format: "invoice" | "receipt") {
+function printBrowserSaleDocument(sale: SaleDetail, format: "invoice" | "receipt", marks: DocumentMarks = NO_DOCUMENT_MARKS) {
   if (typeof window === "undefined") {
     return false;
   }
@@ -1506,7 +1592,7 @@ function printBrowserSaleDocument(sale: SaleDetail, format: "invoice" | "receipt
   }
 
   popup.document.open();
-  popup.document.write(buildBrowserSaleDocumentHtml(sale, format));
+  popup.document.write(buildBrowserSaleDocumentHtml(sale, format, marks));
   popup.document.close();
   return true;
 }
@@ -1748,6 +1834,8 @@ const syncBucketDefinitions: Record<string, { label: string; tables: string[] }>
   sales: { label: "Ventes et mouvements", tables: ["sales", "sale_items", "sale_service_items", "stock_movements"] },
   debts: { label: "Dettes", tables: ["debt_payments"] },
   purchase_orders: { label: "Commandes", tables: ["purchase_orders", "purchase_order_items", "purchase_order_files"] },
+  document_marks: { label: "Signature et cachet", tables: ["document_marks"] },
+  proformas: { label: "Proformas", tables: ["proformas", "proforma_items"] },
   users: { label: "Utilisateurs", tables: ["users"] },
   invoice_sequences: { label: "Facturation", tables: ["invoice_sequences"] },
   inventory_cycles: { label: "Inventaire", tables: ["inventory_cycles"] },
@@ -2447,6 +2535,7 @@ async function runDesktopRowSync(options: { pullOnly: boolean }): Promise<SyncSt
     if (!options.pullOnly && deviceCode) {
       report.failures.push(...(await transferOrderFiles(client, desktopApi)));
     }
+    report.failures.push(...(await syncDocumentMarks(client, desktopApi, { push: !options.pullOnly && Boolean(deviceCode) })));
 
     if (report.failures.length > 0) {
       const shown = report.failures.slice(0, 3).join(" | ");
@@ -3500,9 +3589,163 @@ export const repository = {
     return detail ? { ...withCashSaleDefaults({ ...detail, itemsCount: detail.items.length }), payments: detail.payments ?? [] } : null;
   },
 
-  async printSaleInvoice(saleId: number): Promise<boolean> {
+  async listProformas(): Promise<Proforma[]> {
     if (window.desktopApi) {
-      return window.desktopApi.printSaleInvoice(saleId);
+      return window.desktopApi.listProformas();
+    }
+    return isSupabaseEnabled() ? listSupabaseProformas() : [];
+  },
+
+  /** Creates a proforma or replaces its lines. No sale, no stock movement. */
+  async saveProforma(draft: ProformaDraft): Promise<Proforma[]> {
+    if (window.desktopApi) {
+      return window.desktopApi.saveProforma(draft);
+    }
+    if (!isSupabaseEnabled()) {
+      throw new Error("Les proformas ne sont pas disponibles en mode demonstration.");
+    }
+
+    const client = getSupabaseClient();
+    const profile = await getSupabaseSessionProfile();
+    if (!profile) {
+      throw new Error("Reconnectez-vous pour enregistrer une proforma.");
+    }
+    const existing = draft.id ? (await listSupabaseProformas()).find((entry) => entry.id === draft.id) : undefined;
+    if (draft.id && !existing) {
+      throw new Error("Proforma introuvable. Elle a peut-etre ete supprimee sur un autre poste.");
+    }
+    const [products, services] = await Promise.all([this.listProducts(), this.listServices()]);
+    const proforma = normalizeProformaDraft(
+      draft,
+      { products, services },
+      { canSetPrices: canPriceAndDeleteProformas(profile.role), previousItems: existing?.items ?? [] }
+    );
+    const header = {
+      client_name: proforma.clientName,
+      client_phone: proforma.clientPhone || null,
+      valid_until: proforma.validUntil,
+      note: proforma.note || null,
+    };
+
+    let proformaId: number;
+    let reference: string;
+    if (existing) {
+      proformaId = existing.id;
+      reference = existing.reference;
+      const updateResult = await client.from("proformas").update(header).eq("id", proformaId);
+      ensureData(updateResult.data ?? [], updateResult.error);
+    } else {
+      const numberResult = await client.rpc("next_web_proforma_number");
+      const number = Number(ensureData(numberResult.data, numberResult.error));
+      reference = buildProformaReference(proformaReferencePrefix(new Date().getFullYear(), WEB_DEVICE_CODE), number);
+      const insertResult = await client.from("proformas").insert({ ...header, reference, user_id: profile.id }).select("id").single();
+      proformaId = (ensureData(insertResult.data, insertResult.error) as { id: number }).id;
+    }
+
+    // New lines first, old ones removed after: a connection cut never leaves an empty proforma.
+    const itemsResult = await client.from("proforma_items").insert(
+      proforma.items.map((item) => ({
+        proforma_id: proformaId,
+        product_id: item.productId,
+        service_id: item.serviceId,
+        item_name: item.itemName,
+        unit: item.unit,
+        pack_label: item.packLabel,
+        pack_size: item.packSize,
+        quantity: item.quantity,
+        unit_price: item.unitPrice,
+      }))
+    );
+    if (itemsResult.error && !existing) {
+      await client.from("proformas").delete().eq("id", proformaId);
+    }
+    ensureData(itemsResult.data ?? [], itemsResult.error);
+    if (existing && existing.items.length > 0) {
+      const deleteResult = await client.from("proforma_items").delete().in("id", existing.items.map((item) => item.id));
+      ensureData(deleteResult.data ?? [], deleteResult.error);
+    }
+
+    await insertSupabaseAuditLog(client, {
+      action: existing ? "update" : "create",
+      target_table: "proformas",
+      target_id: proformaId,
+      details: `${existing ? "Modification" : "Creation"} de la proforma ${reference} pour ${proforma.clientName} : ${formatPrice(proformaTotal(proforma))}`,
+    });
+    return listSupabaseProformas();
+  },
+
+  async deleteProformas(ids: number[]): Promise<Proforma[]> {
+    if (window.desktopApi) {
+      return window.desktopApi.deleteProformas(ids);
+    }
+    if (!isSupabaseEnabled()) {
+      throw new Error("Les proformas ne sont pas disponibles en mode demonstration.");
+    }
+    const profile = await getSupabaseSessionProfile();
+    if (!canPriceAndDeleteProformas(profile?.role)) {
+      throw new Error("Seul un administrateur peut supprimer une proforma.");
+    }
+    const client = getSupabaseClient();
+    const entries = (await listSupabaseProformas()).filter((entry) => ids.includes(entry.id));
+    for (const entry of entries) {
+      const result = await client.from("proformas").delete().eq("id", entry.id);
+      ensureData(result.data ?? [], result.error);
+      await insertSupabaseAuditLog(client, {
+        action: "delete",
+        target_table: "proformas",
+        target_id: entry.id,
+        details: `Suppression de la proforma ${entry.reference} (${entry.clientName}, ${formatPrice(proformaTotal(entry))})`,
+      });
+    }
+    return listSupabaseProformas();
+  },
+
+  /** Stamp for everyone, signature for the super admin only. */
+  async getDocumentMarks(): Promise<DocumentMarks> {
+    if (window.desktopApi) {
+      return window.desktopApi.getDocumentMarks();
+    }
+    if (!isSupabaseEnabled()) {
+      return NO_DOCUMENT_MARKS;
+    }
+    // The cloud only returns the signature to the super admin.
+    const result = await getSupabaseClient().from("document_marks").select("kind, image");
+    if (result.error) {
+      throw new Error(documentMarksErrorMessage(result.error.message));
+    }
+    const images = new Map(((result.data ?? []) as Array<{ kind: DocumentMarkKind; image: string | null }>).map((row) => [row.kind, row.image]));
+    const read = (kind: DocumentMarkKind) => {
+      const image = images.get(kind);
+      return isDocumentMarkImage(image) ? image : null;
+    };
+    return { signature: read("signature"), cachet: read("cachet") };
+  },
+
+  async saveDocumentMark(kind: DocumentMarkKind, image: string | null): Promise<DocumentMarks> {
+    if (window.desktopApi) {
+      return window.desktopApi.saveDocumentMark(kind, image);
+    }
+    if (!isSupabaseEnabled()) {
+      throw new Error("La signature et le cachet ne sont pas disponibles en mode demonstration.");
+    }
+    await ensureSuperAdminAccess("Seul le super administrateur peut changer la signature et le cachet.");
+    assertDocumentMark(kind, image);
+    const client = getSupabaseClient();
+    const result = await client.from("document_marks").upsert({ kind, image }, { onConflict: "kind" });
+    if (result.error) {
+      throw new Error(documentMarksErrorMessage(result.error.message));
+    }
+    await insertSupabaseAuditLog(client, {
+      action: image ? "update" : "delete",
+      target_table: "document_marks",
+      details: `${DOCUMENT_MARK_LABELS[kind]} des documents : image ${image ? "enregistree" : "supprimee"}`,
+    });
+    return this.getDocumentMarks();
+  },
+
+  async printSaleInvoice(saleId: number, signed = false): Promise<boolean> {
+    if (window.desktopApi) {
+      return window.desktopApi.printSaleInvoice(saleId, signed);
     }
 
     const detail = await this.getSaleDetail(saleId);
@@ -3510,12 +3753,13 @@ export const repository = {
       return false;
     }
 
-    return printBrowserSaleDocument(detail, "invoice");
+    const marks = await this.getDocumentMarks();
+    return printBrowserSaleDocument(detail, "invoice", { ...marks, signature: signed ? marks.signature : null });
   },
 
-  async exportSalePdf(saleId: number): Promise<string | null> {
+  async exportSalePdf(saleId: number, signed = false): Promise<string | null> {
     if (window.desktopApi) {
-      return window.desktopApi.exportSalePdf(saleId);
+      return window.desktopApi.exportSalePdf(saleId, signed);
     }
 
     const detail = await this.getSaleDetail(saleId);
@@ -3523,7 +3767,8 @@ export const repository = {
       return null;
     }
 
-    printBrowserSaleDocument(detail, "invoice");
+    const marks = await this.getDocumentMarks();
+    printBrowserSaleDocument(detail, "invoice", { ...marks, signature: signed ? marks.signature : null });
     return "La facture s'ouvre dans une fenetre dediee. Utilisez ensuite le dialogue d'impression du navigateur pour enregistrer en PDF.";
   },
 

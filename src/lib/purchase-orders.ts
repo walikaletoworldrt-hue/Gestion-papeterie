@@ -4,6 +4,7 @@
  * The printed order never shows prices.
  */
 import type {
+  DocumentMarks,
   Product,
   PurchaseOrder,
   PurchaseOrderDraft,
@@ -13,7 +14,8 @@ import type {
   PurchaseOrderReceiptDraft,
   PurchaseOrderStatus,
 } from "../types";
-import { COMPANY_ID_NAT, COMPANY_RCCM } from "./company";
+import { COMPANY_ID_NAT, COMPANY_NAME, COMPANY_RCCM } from "./company";
+import { DOCUMENT_MARKS_CSS, documentMarksHtml, NO_DOCUMENT_MARKS } from "./document-marks";
 
 export const PURCHASE_ORDER_STATUS_LABELS: Record<PurchaseOrderStatus, string> = {
   brouillon: "Brouillon",
@@ -506,7 +508,7 @@ export function buildPurchaseOrderText(order: PurchaseOrder) {
     (item, index) => `${index + 1}. ${item.itemName} : ${formatOrderQuantity(item, item.quantity)}${item.note ? ` (${item.note})` : ""}`
   );
   return [
-    `Bon de commande ${order.reference} - Walikale Papeterie`,
+    `Bon de commande ${order.reference} - ${COMPANY_NAME}`,
     `Date : ${formatOrderDate(order.sentAt ?? order.createdAt)}`,
     `A : ${order.supplier}`,
     "",
@@ -535,7 +537,7 @@ function escapeHtml(value: string) {
 }
 
 /** A4 purchase order, without any price. autoPrint opens the print dialog when the page loads. */
-export function buildPurchaseOrderHtml(order: PurchaseOrder, options: { logoSrc: string; preparedBy: string; autoPrint: boolean }) {
+export function buildPurchaseOrderHtml(order: PurchaseOrder, options: { logoSrc: string; preparedBy: string; autoPrint: boolean; marks: DocumentMarks }) {
   const rows = order.items
     .map(
       (item, index) => `
@@ -579,8 +581,8 @@ export function buildPurchaseOrderHtml(order: PurchaseOrder, options: { logoSrc:
       td.qty, th.qty { text-align: center; font-size: 15px; font-weight: 700; width: 80px; }
       .note { margin-top: 12px; padding: 10px 12px; border-left: 4px solid #1567d8; background: #f4f8fd; }
       .summary { margin-top: 10px; color: #5f7391; font-size: 12px; }
-      .signatures { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-top: 34px; }
-      .signature { border-top: 1px solid #8aa4c4; padding-top: 6px; text-align: center; color: #425a7a; font-size: 12px; min-height: 60px; }
+      .signatures { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-top: 18px; align-items: end; break-inside: avoid; }
+      .signature { border-top: 1px solid #8aa4c4; padding-top: 6px; text-align: center; color: #425a7a; font-size: 12px; min-height: 44px; }${DOCUMENT_MARKS_CSS}
       .footer { margin-top: 26px; text-align: center; color: #7a8ca6; font-size: 10.5px; }
       @media print { .sheet { padding: 0; } }
     </style>
@@ -589,9 +591,9 @@ export function buildPurchaseOrderHtml(order: PurchaseOrder, options: { logoSrc:
     <div class="sheet">
       <div class="header">
         <div class="brand">
-          <img src="${escapeHtml(options.logoSrc)}" alt="Walikale to World" />
+          <img src="${escapeHtml(options.logoSrc)}" alt="${COMPANY_NAME}" />
           <div>
-            <h1>Walikale Papeterie</h1>
+            <h1>${COMPANY_NAME}</h1>
             <p><strong>N° RCCM :</strong> ${escapeHtml(COMPANY_RCCM)}</p>
             <p><strong>Id. Nat :</strong> ${escapeHtml(COMPANY_ID_NAT)}</p>
             <p><strong>Contact :</strong> +243 812681339</p>
@@ -619,7 +621,10 @@ export function buildPurchaseOrderHtml(order: PurchaseOrder, options: { logoSrc:
       ${order.note ? `<div class="note"><strong>Remarque :</strong> ${escapeHtml(order.note)}</div>` : ""}
 
       <div class="signatures">
-        <div class="signature">Pour Walikale Papeterie<br />(nom et signature)</div>
+        <div>
+          ${documentMarksHtml(order.status === "annulee" ? NO_DOCUMENT_MARKS : options.marks)}
+          <div class="signature">Pour ${COMPANY_NAME}<br />(nom et signature)</div>
+        </div>
         <div class="signature">Recu par le fournisseur / l'acheteur<br />(nom, signature et date)</div>
       </div>
       <p class="footer">Merci de confirmer la disponibilite des articles et le delai de livraison.</p>

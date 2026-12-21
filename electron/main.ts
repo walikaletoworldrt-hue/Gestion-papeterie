@@ -3,7 +3,8 @@ import path from "node:path";
 import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { LocalDatabase } from "./database";
 import { buildInvoiceHtml } from "./invoice-template";
-import type { SyncSnapshot } from "../src/types";
+import { COMPANY_NAME } from "../src/lib/company";
+import type { DocumentMarkKind, ProformaDraft, SyncSnapshot } from "../src/types";
 import type { RowSyncPulledChanges, RowSyncPushedRow } from "../src/lib/row-sync-schema";
 import type {
   ClientDraft,
@@ -47,7 +48,26 @@ function getAppRoot() {
   return app.isPackaged ? app.getAppPath() : path.join(__dirname, "..");
 }
 
+/** Stamp on every A4 invoice; signature only when asked for, and the database only gives it to the super admin. */
+function getInvoiceMarks(signed: boolean) {
+  const marks = database.getDocumentMarks();
+  return { ...marks, signature: signed ? marks.signature : null };
+}
+
 function registerIpc() {
+  ipcMain.handle("proformas:list", () => database.listProformas());
+  ipcMain.handle("proformas:save", (_event, draft: ProformaDraft) => database.saveProforma(draft));
+  ipcMain.handle("proformas:delete", (_event, ids: number[]) => database.deleteProformas(ids));
+  ipcMain.handle("marks:get", () => database.getDocumentMarks());
+  ipcMain.handle("marks:save", (_event, kind: DocumentMarkKind, image: string | null) => database.saveDocumentMark(kind, image));
+  ipcMain.handle("marks:to-send", () => database.listDocumentMarksToSend());
+  ipcMain.handle("marks:sent", (_event, kind: DocumentMarkKind, changedAt: string, updatedAt: string) =>
+    database.finishDocumentMarkSend(kind, changedAt, updatedAt)
+  );
+  ipcMain.handle("marks:versions", () => database.listDocumentMarkVersions());
+  ipcMain.handle("marks:store", (_event, kind: DocumentMarkKind, image: string | null, updatedAt: string) =>
+    database.storeDocumentMark(kind, image, updatedAt)
+  );
   ipcMain.handle("inventory:list", () => database.listProducts());
   ipcMain.handle("inventory:save", (_event, draft: ProductDraft) => database.saveProduct(draft));
   ipcMain.handle("inventory:delete", (_event, id: number) => database.deleteProduct(id));
@@ -95,14 +115,14 @@ function registerIpc() {
   ipcMain.handle("orders:file-transfer-done", (_event, storagePath: string, action: PurchaseOrderFileTransfer["action"]) =>
     database.finishPurchaseOrderFileTransfer(storagePath, action)
   );
-  ipcMain.handle("sales:print", async (_event, saleId: number) => {
+  ipcMain.handle("sales:print", async (_event, saleId: number, signed?: boolean) => {
     try {
       const sale = database.getSaleDetail(saleId);
       if (!sale) {
         return false;
       }
 
-      await createDocumentWindow(buildInvoiceHtml(sale, getAppRoot(), { interactive: true }), {
+      await createDocumentWindow(buildInvoiceHtml(sale, getAppRoot(), { interactive: true, marks: getInvoiceMarks(Boolean(signed)) }), {
         show: true,
         title: `Facture ${sale.reference}`,
       });
@@ -131,7 +151,7 @@ function registerIpc() {
       return false;
     }
   });
-  ipcMain.handle("sales:export-pdf", async (_event, saleId: number) => {
+  ipcMain.handle("sales:export-pdf", async (_event, saleId: number, signed?: boolean) => {
     try {
       const sale = database.getSaleDetail(saleId);
       if (!sale) {
@@ -142,7 +162,7 @@ function registerIpc() {
       const baseFilePath = path.join(downloadsPath, `${sale.reference}.pdf`);
       const filePath = await getAvailablePdfPath(baseFilePath);
 
-      const win = await createDocumentWindow(buildInvoiceHtml(sale, getAppRoot()));
+      const win = await createDocumentWindow(buildInvoiceHtml(sale, getAppRoot(), { marks: getInvoiceMarks(Boolean(signed)) }));
 
       try {
         await waitForWindowReady(win);
@@ -362,12 +382,12 @@ async function createManualBackup() {
   const dialogOwner = mainWindow ?? BrowserWindow.getFocusedWindow() ?? null;
   const result = dialogOwner
     ? await dialog.showSaveDialog(dialogOwner, {
-        title: "Sauvegarder les donnees de Walikale Papeterie",
+        title: `Sauvegarder les donnees de ${COMPANY_NAME}`,
         defaultPath,
         filters: [{ name: "Sauvegarde Walikale", extensions: ["json"] }],
       })
     : await dialog.showSaveDialog({
-        title: "Sauvegarder les donnees de Walikale Papeterie",
+        title: `Sauvegarder les donnees de ${COMPANY_NAME}`,
         defaultPath,
         filters: [{ name: "Sauvegarde Walikale", extensions: ["json"] }],
       });
@@ -385,13 +405,13 @@ async function restoreBackupFromDialog() {
   const dialogOwner = mainWindow ?? BrowserWindow.getFocusedWindow() ?? null;
   const result = dialogOwner
     ? await dialog.showOpenDialog(dialogOwner, {
-        title: "Restaurer une sauvegarde Walikale Papeterie",
+        title: `Restaurer une sauvegarde ${COMPANY_NAME}`,
         defaultPath: backupDir,
         properties: ["openFile"],
         filters: [{ name: "Sauvegarde Walikale", extensions: ["json"] }],
       })
     : await dialog.showOpenDialog({
-        title: "Restaurer une sauvegarde Walikale Papeterie",
+        title: `Restaurer une sauvegarde ${COMPANY_NAME}`,
         defaultPath: backupDir,
         properties: ["openFile"],
         filters: [{ name: "Sauvegarde Walikale", extensions: ["json"] }],
@@ -406,7 +426,7 @@ async function restoreBackupFromDialog() {
   const payload = JSON.parse(raw) as Partial<BackupPayload>;
 
   if (payload.app !== "walikale-papeterie" || !payload.snapshot) {
-    throw new Error("Ce fichier n'est pas une sauvegarde valide de Walikale Papeterie.");
+    throw new Error(`Ce fichier n'est pas une sauvegarde valide de ${COMPANY_NAME}.`);
   }
 
   database.importSyncSnapshot(payload.snapshot);
@@ -643,7 +663,7 @@ function createWindow() {
     minWidth: 980,
     minHeight: 640,
     backgroundColor: "#eef2f7",
-    title: "Walikale Papeterie",
+    title: COMPANY_NAME,
     autoHideMenuBar: true,
     webPreferences: {
       preload: preloadPath,

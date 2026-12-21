@@ -17,7 +17,7 @@ import {
   remainingQuantity,
   suggestOrderQuantity,
 } from "../lib/purchase-orders";
-import type { Product, PurchaseOrder, PurchaseOrderDraft, PurchaseOrderFile, PurchaseOrderStatus } from "../types";
+import type { DocumentMarks, Product, PurchaseOrder, PurchaseOrderDraft, PurchaseOrderFile, PurchaseOrderStatus } from "../types";
 import { OrderFiles, OrderQuoteModal, PriceHistoryPanel } from "./OrderQuote";
 import { EmptyState, Modal } from "./ui";
 
@@ -36,6 +36,10 @@ type Props = {
   currentUserName: string;
   /** Absolute URL of the logo, printed on the order. */
   logoSrc: string;
+  documentMarks: DocumentMarks;
+  /** The super admin ticked "Mettre ma signature". */
+  signDocuments: boolean;
+  onSignDocumentsChange: (signed: boolean) => void;
   onOrdersChange: (orders: PurchaseOrder[]) => void;
   /** Stock changed (goods received): reload everything. */
   onStockChange: () => Promise<void>;
@@ -97,6 +101,9 @@ export function PurchaseOrdersTab({
   isSuperAdmin,
   currentUserName,
   logoSrc,
+  documentMarks,
+  signDocuments,
+  onSignDocumentsChange,
   onOrdersChange,
   onStockChange,
   showToast,
@@ -445,7 +452,12 @@ export function PurchaseOrdersTab({
   }
 
   function orderHtml(order: PurchaseOrder, autoPrint: boolean) {
-    return buildPurchaseOrderHtml(order, { logoSrc, preparedBy: order.userName || currentUserName, autoPrint });
+    return buildPurchaseOrderHtml(order, {
+      logoSrc,
+      preparedBy: order.userName || currentUserName,
+      autoPrint,
+      marks: { ...documentMarks, signature: signDocuments ? documentMarks.signature : null },
+    });
   }
 
   function printOrder(order: PurchaseOrder) {
@@ -897,6 +909,12 @@ export function PurchaseOrdersTab({
             onDelete={(file) => confirmDeleteFile(detailOrder, file)}
             onError={(message) => showToast("error", message)}
           />
+          {documentMarks.signature && detailOrder.status !== "annulee" ? (
+            <label className="marks-check">
+              <input type="checkbox" checked={signDocuments} onChange={(event) => onSignDocumentsChange(event.target.checked)} />
+              Mettre ma signature
+            </label>
+          ) : null}
           <div className="orders-detail-actions">
             {detailOrder.status !== "annulee" ? (
               <button

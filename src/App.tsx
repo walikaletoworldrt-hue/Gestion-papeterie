@@ -1,6 +1,11 @@
 import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
 import { EmptyState, Modal } from "./components/ui";
+import { DocumentMarksPanel } from "./components/DocumentMarksPanel";
 import { PurchaseOrdersTab } from "./components/PurchaseOrdersTab";
+import { ProformasTab } from "./components/ProformasTab";
+import { NO_DOCUMENT_MARKS } from "./lib/document-marks";
+import { canPriceAndDeleteProformas } from "./lib/proformas";
+import type { DocumentMarks, Proforma } from "./types";
 import { pendingUnitsByProduct, suggestOrderQuantity } from "./lib/purchase-orders";
 import brandLogo from "../img/logo-walikale1.png";
 // Same logo without the white margins, so it reads well at small sizes on screen.
@@ -10,7 +15,7 @@ import { toLocalDay } from "./lib/sale-client";
 import { isNetworkErrorMessage } from "./lib/audit-source";
 import { describePack, hasPack, saleLineDisplay, unitsRequestedByProduct } from "./lib/packaging";
 import { CREDIT_PAYMENT_METHOD, canSellOnCredit, formatDayFr, isDebtOverdue, paymentMethodLabel, roundMoney } from "./lib/credit";
-import { COMPANY_ID_NAT, COMPANY_LEGAL_LINE, COMPANY_RCCM } from "./lib/company";
+import { COMPANY_ID_NAT, COMPANY_LEGAL_LINE, COMPANY_NAME, COMPANY_RCCM } from "./lib/company";
 import type {
   DebtPayment,
   ActivityHistoryItem,
@@ -52,6 +57,7 @@ const tabs: { id: TabId; label: string }[] = [
   { id: "replenishments", label: "Reapprovisionnement" },
   { id: "orders", label: "Commandes" },
   { id: "sales", label: "Ventes" },
+  { id: "proformas", label: "Proformas" },
   { id: "debts", label: "Dettes" },
   { id: "cybercafe", label: "Cybercafe" },
   { id: "current-stock", label: "Stock actuel" },
@@ -577,10 +583,10 @@ function buildExpenseReportPrintHtml(options: {
         <div class="sheet">
           <div class="header">
             <div class="brand-block">
-              <img class="brand-logo" src="${escapeHtml(options.logoSrc)}" alt="Logo Walikale Papeterie" />
+              <img class="brand-logo" src="${escapeHtml(options.logoSrc)}" alt="Logo ${COMPANY_NAME}" />
               <div class="brand-copy">
                 <p class="kicker">Rapport financier</p>
-                <h1>Walikale Papeterie</h1>
+                <h1>${COMPANY_NAME}</h1>
                 <p class="subtitle">Rapport complet des ventes et depenses pour impression papier ou export PDF.</p>
                 <p class="shop-meta">
                   Q. Camp TP, avenue Kuya, route vers Mubi, en face du Bureau PAM<br />
@@ -692,7 +698,7 @@ function buildExpenseReportPrintHtml(options: {
           </section>
 
           <div class="footer">
-            <p>Document genere par Walikale Papeterie pour suivi financier interne.</p>
+            <p>Document genere par ${COMPANY_NAME} pour suivi financier interne.</p>
           </div>
         </div>
         <script>
@@ -1045,6 +1051,10 @@ export default function App() {
   const [sales, setSales] = useState<SaleRecord[]>([]);
   const [debtPayments, setDebtPayments] = useState<DebtPayment[]>([]);
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
+  const [proformas, setProformas] = useState<Proforma[]>([]);
+  const [documentMarks, setDocumentMarks] = useState<DocumentMarks>(NO_DOCUMENT_MARKS);
+  // Off at each start: signing a document stays a choice.
+  const [signDocuments, setSignDocuments] = useState(false);
   const [saleCreditDraft, setSaleCreditDraft] = useState({ phone: "", amountPaid: "", dueDate: "" });
   const [debtPaymentDraft, setDebtPaymentDraft] = useState<{ saleId: number; amount: string; paymentMethod: string; note: string } | null>(null);
   const [debtPaymentError, setDebtPaymentError] = useState("");
@@ -1357,6 +1367,8 @@ export default function App() {
       repository.listInitialStocks(),
       repository.listDebtPayments(),
       repository.listPurchaseOrders(),
+      repository.getDocumentMarks(),
+      repository.listProformas(),
     ]);
 
     const errors = settled
@@ -1397,6 +1409,8 @@ export default function App() {
     setInitialStocks(nextInitialStocks);
     setDebtPayments(nextDebtPayments);
     setPurchaseOrders(nextPurchaseOrders);
+    setProformas(settled[18].status === "fulfilled" ? settled[18].value : []);
+    setDocumentMarks(settled[17].status === "fulfilled" ? settled[17].value : NO_DOCUMENT_MARKS);
     setActivityHistory(nextActivityHistory);
     setMetrics(nextMetrics);
     setCurrentStock(sortByName(nextCurrentStock, (item) => item.productName));
@@ -1874,7 +1888,7 @@ export default function App() {
       ? `du ${cybercafeReportStart ? formatDateOnly(cybercafeReportStart) : "debut"} au ${cybercafeReportEnd ? formatDateOnly(cybercafeReportEnd) : "aujourd'hui"}`
       : "pour tout l'historique";
     const body = [
-      "RAPPORT CYBERCAFE - WALIKALE TO WORLD",
+      `RAPPORT CYBERCAFE - ${COMPANY_NAME.toUpperCase()}`,
       `Periode : ${period}`,
       `Envoye par : ${currentUser?.fullName ?? currentUser?.username ?? "Utilisateur inconnu"}`,
       "",
@@ -3741,10 +3755,10 @@ export default function App() {
       <div className="login-shell">
         <div className="login-panel loading-panel">
           <div className="login-brand-mark loading-brand-mark">
-            <img className="login-logo" src={brandLogoCropped} alt="Logo Walikale to World" />
+            <img className="login-logo" src={brandLogoCropped} alt={`Logo ${COMPANY_NAME}`} />
           </div>
           <p className="login-kicker">Ouverture en cours</p>
-          <h1>Gestion papeterie Walikale to world</h1>
+          <h1>Gestion {COMPANY_NAME}</h1>
           <p className="login-copy">Preparation de votre espace de travail...</p>
           {startupIssue ? <p className="error-text startup-error">{startupIssue}</p> : null}
         </div>
@@ -3759,10 +3773,10 @@ export default function App() {
       <div className="login-shell">
         <article className="login-panel login-panel-standalone">
           <div className="login-brand-mark login-brand-banner">
-            <img className="login-logo" src={brandLogoCropped} alt="Logo Walikale to World" />
+            <img className="login-logo" src={brandLogoCropped} alt={`Logo ${COMPANY_NAME}`} />
           </div>
           <div className="login-panel-header">
-            <h1 className="login-title">WALIKALE TO WORLD</h1>
+            <h1 className="login-title">{COMPANY_NAME.toUpperCase()}</h1>
             <p className="login-subtitle">Gestion des stocks</p>
           </div>
 
@@ -3893,7 +3907,7 @@ export default function App() {
     }
 
     try {
-      const success = await repository.printSaleInvoice(selectedSaleDetail.id);
+      const success = await repository.printSaleInvoice(selectedSaleDetail.id, signDocuments);
       setInvoiceMessage(success ? "La fenetre de facture a ete ouverte avec les actions d'impression." : "Impossible d'imprimer cette facture.");
       showToast(
         success ? "success" : "error",
@@ -3912,7 +3926,7 @@ export default function App() {
     }
 
     try {
-      const result = await repository.exportSalePdf(selectedSaleDetail.id);
+      const result = await repository.exportSalePdf(selectedSaleDetail.id, signDocuments);
       setInvoiceMessage(result ? `PDF exporte: ${result}` : "Export PDF annule ou impossible.");
       showToast(result ? "success" : "info", result ? `PDF exporte: ${result}` : "Export PDF annule ou impossible.");
     } catch (error) {
@@ -3964,10 +3978,10 @@ export default function App() {
         <div className="topbar-main">
           <div className="brand">
             <div className="brand-logo-shell brand-logo-banner">
-              <img className="brand-logo" src={brandLogoCropped} alt="Walikale to World Tech Adapt Hub" />
+              <img className="brand-logo" src={brandLogoCropped} alt={COMPANY_NAME} />
             </div>
             <div className="brand-copy">
-              <p className="brand-title">Walikale to World</p>
+              <p className="brand-title">{COMPANY_NAME}</p>
               <p className="brand-subtitle">Gestion des stocks</p>
               <p className="brand-legal">
                 RCCM : {COMPANY_RCCM} | Id. Nat : {COMPANY_ID_NAT}
@@ -4071,7 +4085,7 @@ export default function App() {
                 <div className="hero-story-grid">
                   <article className="hero-story-card">
                     <span className="hero-story-label">A propos de l'entreprise</span>
-                    <h3>Walikale to World est un etablissement de reference qui rapproche la technologie des besoins quotidiens.</h3>
+                    <h3>{COMPANY_NAME} est un etablissement de reference qui rapproche la technologie des besoins quotidiens.</h3>
                     <p>
                       Depuis plus de 4 ans, l'entreprise facilite l'acces a Internet, accompagne la
                       population par des formations en informatique et propose des services pratiques
@@ -5204,8 +5218,28 @@ export default function App() {
             isSuperAdmin={isSuperAdmin}
             currentUserName={currentUser?.fullName ?? ""}
             logoSrc={new URL(brandLogo, window.location.href).href}
+            documentMarks={documentMarks}
+            signDocuments={signDocuments}
+            onSignDocumentsChange={setSignDocuments}
             onOrdersChange={setPurchaseOrders}
             onStockChange={loadData}
+            showToast={showToast}
+            askConfirmation={askConfirmation}
+          />
+        )}
+
+        {activeTab === "proformas" && (
+          <ProformasTab
+            proformas={proformas}
+            products={products}
+            services={services}
+            clients={clients}
+            canPriceAndDelete={canPriceAndDeleteProformas(currentUser?.role)}
+            logoSrc={new URL(brandLogo, window.location.href).href}
+            documentMarks={documentMarks}
+            signDocuments={signDocuments}
+            onSignDocumentsChange={setSignDocuments}
+            onProformasChange={setProformas}
             showToast={showToast}
             askConfirmation={askConfirmation}
           />
@@ -5544,6 +5578,10 @@ export default function App() {
             </div>
             )}
           </section>
+        )}
+
+        {activeTab === "utilisateurs" && isSuperAdmin && (
+          <DocumentMarksPanel marks={documentMarks} onMarksChange={setDocumentMarks} showToast={showToast} askConfirmation={askConfirmation} />
         )}
 
         {activeTab === "utilisateurs" && isSuperAdmin && (
@@ -6941,11 +6979,11 @@ export default function App() {
             <div className="sale-detail-card modal-detail-card">
               <div className="invoice-header">
                 <div className="invoice-logo-shell">
-                  <img className="invoice-logo" src={brandLogo} alt="Walikale to World Tech Adapt Hub" />
+                  <img className="invoice-logo" src={brandLogo} alt={COMPANY_NAME} />
                 </div>
                 <div className="invoice-copy">
                   <h2>Details de la facture {selectedSaleDetail.reference}</h2>
-                  <p className="invoice-subtitle">Walikale Papeterie</p>
+                  <p className="invoice-subtitle">{COMPANY_NAME}</p>
                 </div>
               </div>
             <div className="sale-detail-meta">
@@ -6979,6 +7017,12 @@ export default function App() {
                   </ul>
                 ) : null}
               </div>
+            ) : null}
+            {documentMarks.signature ? (
+              <label className="marks-check">
+                <input type="checkbox" checked={signDocuments} onChange={(event) => setSignDocuments(event.target.checked)} />
+                Mettre ma signature
+              </label>
             ) : null}
             <div className="sales-actions-row invoice-actions-row">
               <button className="ghost-btn" type="button" onClick={() => void handlePrintInvoice()}>

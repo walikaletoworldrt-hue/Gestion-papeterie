@@ -11,7 +11,7 @@ export type TabId =
   | "utilisateurs"
   | "history"
   | "debts"
-  | "orders";
+  | "orders" | "proformas";
 
 export type Product = {
   id: number;
@@ -572,9 +572,73 @@ export type SyncSnapshot = {
   purchaseOrderItems?: Array<Record<string, unknown>>;
   /** Description of the documents only: the files are not in the backup. */
   purchaseOrderFiles?: Array<Record<string, unknown>>;
+  /** Missing in backups made before proformas existed. */
+  proformas?: Array<Record<string, unknown>>;
+  proformaItems?: Array<Record<string, unknown>>;
 };
 
+/** Price offer for a client: never linked to the sales or the stock. */
+export type ProformaItem = {
+  id: number;
+  productId: number | null;
+  serviceId: number | null;
+  itemName: string;
+  unit: string;
+  /** Sold by the pack (ream, box...): name and units per pack. Null = by the unit. */
+  packLabel: string | null;
+  packSize: number | null;
+  /** In packs when packLabel is set, otherwise in units. */
+  quantity: number;
+  /** Price of one pack or one unit. */
+  unitPrice: number;
+};
+
+export type Proforma = {
+  id: number;
+  reference: string;
+  clientName: string;
+  clientPhone: string;
+  /** Last day (YYYY-MM-DD) the prices are valid. */
+  validUntil: string | null;
+  note: string;
+  createdAt: string;
+  userName: string;
+  items: ProformaItem[];
+};
+
+export type ProformaDraft = {
+  id?: number;
+  clientName: string;
+  clientPhone: string;
+  validUntil: string;
+  note: string;
+  items: Array<{
+    productId: number | null;
+    serviceId: number | null;
+    itemName: string;
+    unit: string;
+    saleUnit: "unit" | "pack";
+    quantity: number;
+    /** Used for administrators only; the others get the catalogue price. */
+    unitPrice?: number;
+  }>;
+};
+
+export type DocumentMarkKind = "signature" | "cachet";
+
+/** PNG images (data addresses) printed on the documents. The signature is only given to the super admin. */
+export type DocumentMarks = Record<DocumentMarkKind, string | null>;
+
 export type DesktopApi = {
+  listProformas: () => Promise<Proforma[]>;
+  saveProforma: (draft: ProformaDraft) => Promise<Proforma[]>;
+  deleteProformas: (ids: number[]) => Promise<Proforma[]>;
+  getDocumentMarks: () => Promise<DocumentMarks>;
+  saveDocumentMark: (kind: DocumentMarkKind, image: string | null) => Promise<DocumentMarks>;
+  listDocumentMarksToSend: () => Promise<Array<{ kind: DocumentMarkKind; image: string | null; changedAt: string }>>;
+  finishDocumentMarkSend: (kind: DocumentMarkKind, changedAt: string, updatedAt: string) => Promise<void>;
+  listDocumentMarkVersions: () => Promise<Array<{ kind: DocumentMarkKind; updatedAt: string | null }>>;
+  storeDocumentMark: (kind: DocumentMarkKind, image: string | null, updatedAt: string) => Promise<void>;
   getPlatform: () => string;
   listProducts: () => Promise<Product[]>;
   saveProduct: (draft: ProductDraft) => Promise<Product[]>;
@@ -609,8 +673,8 @@ export type DesktopApi = {
   readPurchaseOrderFile: (storagePath: string) => Promise<Uint8Array | null>;
   listPurchaseOrderFileTransfers: () => Promise<PurchaseOrderFileTransfer[]>;
   finishPurchaseOrderFileTransfer: (storagePath: string, action: PurchaseOrderFileTransfer["action"]) => Promise<void>;
-  printSaleInvoice: (saleId: number) => Promise<boolean>;
-  exportSalePdf: (saleId: number) => Promise<string | null>;
+  printSaleInvoice: (saleId: number, signed: boolean) => Promise<boolean>;
+  exportSalePdf: (saleId: number, signed: boolean) => Promise<string | null>;
   printSaleReceipt: (saleId: number) => Promise<boolean>;
   exportSaleReceiptPdf: (saleId: number) => Promise<string | null>;
   exportExpenseReportPdf: (html: string, fileName: string) => Promise<string | null>;

@@ -13,6 +13,10 @@ import type {
   MikhmonSale,
   CloudDesktopSessionDraft,
   DashboardMetrics,
+  DocumentMarkKind,
+  Proforma,
+  ProformaDraft,
+  DocumentMarks,
   ExpenseDraft,
   ExpenseItem,
   InvoiceSeriesInfo,
@@ -83,8 +87,19 @@ contextBridge.exposeInMainWorld("desktopApi", {
   listPurchaseOrderFileTransfers: (): Promise<PurchaseOrderFileTransfer[]> => ipcRenderer.invoke("orders:file-transfers"),
   finishPurchaseOrderFileTransfer: (storagePath: string, action: PurchaseOrderFileTransfer["action"]): Promise<void> =>
     ipcRenderer.invoke("orders:file-transfer-done", storagePath, action),
-  printSaleInvoice: (saleId: number): Promise<boolean> => ipcRenderer.invoke("sales:print", saleId),
-  exportSalePdf: (saleId: number): Promise<string | null> => ipcRenderer.invoke("sales:export-pdf", saleId),
+  listProformas: (): Promise<Proforma[]> => ipcRenderer.invoke("proformas:list"),
+  saveProforma: (draft: ProformaDraft): Promise<Proforma[]> => ipcRenderer.invoke("proformas:save", draft),
+  deleteProformas: (ids: number[]): Promise<Proforma[]> => ipcRenderer.invoke("proformas:delete", ids),
+  getDocumentMarks: (): Promise<DocumentMarks> => ipcRenderer.invoke("marks:get"),
+  saveDocumentMark: (kind: DocumentMarkKind, image: string | null): Promise<DocumentMarks> => ipcRenderer.invoke("marks:save", kind, image),
+  listDocumentMarksToSend: (): Promise<Array<{ kind: DocumentMarkKind; image: string | null; changedAt: string }>> => ipcRenderer.invoke("marks:to-send"),
+  finishDocumentMarkSend: (kind: DocumentMarkKind, changedAt: string, updatedAt: string): Promise<void> =>
+    ipcRenderer.invoke("marks:sent", kind, changedAt, updatedAt),
+  listDocumentMarkVersions: (): Promise<Array<{ kind: DocumentMarkKind; updatedAt: string | null }>> => ipcRenderer.invoke("marks:versions"),
+  storeDocumentMark: (kind: DocumentMarkKind, image: string | null, updatedAt: string): Promise<void> =>
+    ipcRenderer.invoke("marks:store", kind, image, updatedAt),
+  printSaleInvoice: (saleId: number, signed: boolean): Promise<boolean> => ipcRenderer.invoke("sales:print", saleId, signed),
+  exportSalePdf: (saleId: number, signed: boolean): Promise<string | null> => ipcRenderer.invoke("sales:export-pdf", saleId, signed),
   printSaleReceipt: (saleId: number): Promise<boolean> => ipcRenderer.invoke("sales:print-receipt", saleId),
   exportSaleReceiptPdf: (saleId: number): Promise<string | null> => ipcRenderer.invoke("sales:export-receipt-pdf", saleId),
   exportExpenseReportPdf: (html: string, fileName: string): Promise<string | null> =>

@@ -36,6 +36,14 @@ import {
   type CreditTerms,
 } from "../src/lib/credit";
 import { mergeSaleLines, normalizePackSettings, resolveSaleLine, summarizeSaleLines, unitsRequestedByProduct } from "../src/lib/packaging";
+import { assertDocumentMark, isDocumentMarkImage } from "../src/lib/document-marks";
+import {
+  buildProformaReference,
+  canPriceAndDeleteProformas,
+  normalizeProformaDraft,
+  proformaReferencePrefix,
+  proformaTotal,
+} from "../src/lib/proformas";
 import { displayAuditPlatform, isOfflineAuditPlatform, OFFLINE_DESKTOP_PLATFORM } from "../src/lib/audit-source";
 import {
   assertOrderAcceptsQuote,
@@ -64,6 +72,11 @@ import type {
   AppUser,
   DebtPayment,
   DebtPaymentDraft,
+  DocumentMarkKind,
+  DocumentMarks,
+  Proforma,
+  ProformaDraft,
+  ProformaItem,
   PurchaseOrder,
   PurchaseOrderDraft,
   PurchaseOrderFileDraft,
@@ -646,6 +659,8 @@ export class LocalDatabase {
     this.ensureCreditColumns();
     this.ensurePackColumns();
     this.ensurePurchaseOrderTables();
+    this.ensureDocumentMarksTable();
+    this.ensureProformaTables();
     this.ensureInventoryCycleSeed();
     this.ensureInvoiceSequenceSettings();
     this.ensureSyncSettings();
@@ -785,6 +800,302 @@ export class LocalDatabase {
     };
     addMissing("products", [["pack_label", "TEXT"], ["pack_size", "INTEGER"], ["pack_price", "REAL"]]);
     addMissing("sale_items", [["pack_label", "TEXT"], ["pack_count", "INTEGER"], ["pack_size", "INTEGER"]]);
+  }
+
+  /** Proforma invoices: price offers, apart from the sales and the stock. */
+  private ensureProformaTables() {
+    const existed = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'proformas'").get();
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS proformas (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        reference TEXT NOT NULL,
+        client_name TEXT NOT NULL,
+        client_phone TEXT,
+        valid_until TEXT,
+        note TEXT,
+        created_at TEXT NOT NULL,
+        user_id INTEGER,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS proforma_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        proforma_id INTEGER NOT NULL,
+        product_id INTEGER,
+        service_id INTEGER,
+        item_name TEXT NOT NULL,
+        unit TEXT NOT NULL DEFAULT 'piece',
+        pack_label TEXT,
+        pack_size INTEGER,
+        quantity INTEGER NOT NULL,
+        unit_price REAL NOT NULL,
+        FOREIGN KEY (proforma_id) REFERENCES proformas(id) ON DELETE CASCADE,
+        FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE SET NULL,
+        FOREIGN KEY (service_id) REFERENCES services(id) ON DELETE SET NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_proforma_items_proforma ON proforma_items(proforma_id);
+
+      -- This PC only: last number given, so the number of a deleted proforma is never given to another client.
+      CREATE TABLE IF NOT EXISTS proforma_numbers (
+        prefix TEXT PRIMARY KEY,
+        last_number INTEGER NOT NULL
+      );
+    `);
+    // The previous version may already have synced past proformas made on another PC: read the cloud from the start once.
+    const syncedBefore = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'row_sync_state'").get();
+    if (!existed && syncedBefore) this.db.prepare("UPDATE row_sync_state SET last_pulled_version = 0 WHERE id = 1").run();
+  }
+
+  listProformas(): Proforma[] {
+    this.requireAuthenticatedUser();
+    const itemsByProforma = new Map<number, ProformaItem[]>();
+    (
+      this.db
+        .prepare("SELECT id, proforma_id, product_id, service_id, item_name, unit, pack_label, pack_size, quantity, unit_price FROM proforma_items ORDER BY id ASC")
+        .all() as Array<{
+        id: number;
+        proforma_id: number;
+        product_id: number | null;
+        service_id: number | null;
+        item_name: string;
+        unit: string;
+        pack_label: string | null;
+        pack_size: number | null;
+        quantity: number;
+        unit_price: number;
+      }>
+    ).forEach((row) => {
+      const item: ProformaItem = {
+        id: row.id,
+        productId: row.product_id,
+        serviceId: row.service_id,
+        itemName: row.item_name,
+        unit: row.unit,
+        packLabel: row.pack_label,
+        packSize: row.pack_size,
+        quantity: Number(row.quantity),
+        unitPrice: Number(row.unit_price),
+      };
+      const list = itemsByProforma.get(row.proforma_id);
+      if (list) list.push(item);
+      else itemsByProforma.set(row.proforma_id, [item]);
+    });
+
+    return (
+      this.db
+        .prepare(`
+          SELECT p.id, p.reference, p.client_name, p.client_phone, p.valid_until, p.note, p.created_at, u.full_name AS user_name
+          FROM proformas p
+          LEFT JOIN users u ON u.id = p.user_id
+          ORDER BY datetime(p.created_at) DESC, p.id DESC
+        `)
+        .all() as Array<{
+        id: number;
+        reference: string;
+        client_name: string;
+        client_phone: string | null;
+        valid_until: string | null;
+        note: string | null;
+        created_at: string;
+        user_name: string | null;
+      }>
+    ).map((row) => ({
+      id: row.id,
+      reference: row.reference,
+      clientName: row.client_name,
+      clientPhone: row.client_phone ?? "",
+      validUntil: row.valid_until,
+      note: row.note ?? "",
+      createdAt: row.created_at,
+      userName: row.user_name ?? "",
+      items: itemsByProforma.get(row.id) ?? [],
+    }));
+  }
+
+  /** Creates a proforma or replaces its lines. No sale, no stock movement. */
+  saveProforma(draft: ProformaDraft): Proforma[] {
+    this.requirePermission("manage_sales");
+    const actor = this.requireAuthenticatedUser();
+    const existing = draft.id ? this.listProformas().find((entry) => entry.id === draft.id) : undefined;
+    if (draft.id && !existing) {
+      throw new Error("Proforma introuvable. Elle a peut-etre ete supprimee sur un autre poste.");
+    }
+    const proforma = normalizeProformaDraft(
+      draft,
+      { products: this.listProducts(), services: this.listServices() },
+      { canSetPrices: canPriceAndDeleteProformas(actor.role), previousItems: existing?.items ?? [] }
+    );
+    const userId = this.getActorUserId();
+
+    this.db.transaction(() => {
+      let proformaId: number;
+      let reference: string;
+      if (existing) {
+        proformaId = existing.id;
+        reference = existing.reference;
+        this.db
+          .prepare("UPDATE proformas SET client_name = ?, client_phone = ?, valid_until = ?, note = ? WHERE id = ?")
+          .run(proforma.clientName, proforma.clientPhone || null, proforma.validUntil, proforma.note || null, proformaId);
+        this.db.prepare("DELETE FROM proforma_items WHERE proforma_id = ?").run(proformaId);
+      } else {
+        reference = this.generateProformaReference();
+        proformaId = Number(
+          this.db
+            .prepare("INSERT INTO proformas (reference, client_name, client_phone, valid_until, note, created_at, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)")
+            .run(reference, proforma.clientName, proforma.clientPhone || null, proforma.validUntil, proforma.note || null, new Date().toISOString(), userId)
+            .lastInsertRowid
+        );
+      }
+      const insertItem = this.db.prepare(`
+        INSERT INTO proforma_items (proforma_id, product_id, service_id, item_name, unit, pack_label, pack_size, quantity, unit_price)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      proforma.items.forEach((item) =>
+        insertItem.run(proformaId, item.productId, item.serviceId, item.itemName, item.unit, item.packLabel, item.packSize, item.quantity, item.unitPrice)
+      );
+      this.logAction(
+        userId,
+        existing ? "update" : "create",
+        "proformas",
+        proformaId,
+        `${existing ? "Modification" : "Creation"} de la proforma ${reference} pour ${proforma.clientName} : ${formatPrice(proformaTotal(proforma))}`
+      );
+    })();
+
+    return this.listProformas();
+  }
+
+  deleteProformas(ids: number[]): Proforma[] {
+    if (!canPriceAndDeleteProformas(this.requireAuthenticatedUser().role)) {
+      throw new Error("Seul un administrateur peut supprimer une proforma.");
+    }
+    const wanted = new Set(ids.map(Number));
+    const entries = this.listProformas().filter((entry) => wanted.has(entry.id));
+    this.db.transaction(() => {
+      entries.forEach((entry) => {
+        this.db.prepare("DELETE FROM proforma_items WHERE proforma_id = ?").run(entry.id);
+        this.db.prepare("DELETE FROM proformas WHERE id = ?").run(entry.id);
+        this.logAction(
+          this.getActorUserId(),
+          "delete",
+          "proformas",
+          entry.id,
+          `Suppression de la proforma ${entry.reference} (${entry.clientName}, ${formatPrice(proformaTotal(entry))})`
+        );
+      });
+    })();
+    return this.listProformas();
+  }
+
+  private generateProformaReference() {
+    const deviceCode = this.getDeviceCode();
+    if (!deviceCode) {
+      throw new Error(
+        "Ce poste n'a pas encore de code (P1, P2...). Le super administrateur doit le definir dans Stock initial > Code poste avant la premiere proforma."
+      );
+    }
+    const prefix = proformaReferencePrefix(new Date().getFullYear(), deviceCode);
+    const references = (this.db.prepare("SELECT reference FROM proformas WHERE reference LIKE ?").all(`${prefix}%`) as Array<{ reference: string }>).map(
+      (row) => row.reference
+    );
+    const last = this.db.prepare("SELECT last_number FROM proforma_numbers WHERE prefix = ?").get(prefix) as { last_number: number } | undefined;
+    const number = Math.max(nextPurchaseOrderNumber(references, prefix), (last?.last_number ?? 0) + 1);
+    this.db
+      .prepare("INSERT INTO proforma_numbers (prefix, last_number) VALUES (?, ?) ON CONFLICT (prefix) DO UPDATE SET last_number = excluded.last_number")
+      .run(prefix, number);
+    return buildProformaReference(prefix, number);
+  }
+
+  /** Signature and stamp. Not in the backups: a backup is a readable file, the signature must not leave this way. */
+  private ensureDocumentMarksTable() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS document_marks (
+        kind TEXT PRIMARY KEY,
+        image TEXT,
+        updated_at TEXT,
+        changed_at TEXT NOT NULL,
+        dirty INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+  }
+
+  private readDocumentMark(kind: DocumentMarkKind) {
+    const row = this.db.prepare("SELECT image, updated_at, changed_at, dirty FROM document_marks WHERE kind = ?").get(kind) as
+      | { image: string | null; updated_at: string | null; changed_at: string; dirty: number }
+      | undefined;
+    if (!row) return null;
+    // The signature is encrypted with the Windows account key, like the sync passwords.
+    const image = kind === "signature" ? this.decryptSyncSecret(row.image) : row.image;
+    return { image: isDocumentMarkImage(image) ? image : null, unreadable: Boolean(row.image) && !isDocumentMarkImage(image), row };
+  }
+
+  private writeDocumentMark(kind: DocumentMarkKind, image: string | null, updatedAt: string | null, dirty: boolean) {
+    const stored = kind === "signature" && image ? this.encryptSyncSecret(image) : image;
+    if (image && !stored) {
+      throw new Error("Windows ne permet pas de proteger la signature sur ce PC. Elle n'a pas ete enregistree.");
+    }
+    this.db
+      .prepare(
+        `INSERT INTO document_marks (kind, image, updated_at, changed_at, dirty) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (kind) DO UPDATE SET image = excluded.image, updated_at = excluded.updated_at, changed_at = excluded.changed_at, dirty = excluded.dirty`
+      )
+      .run(kind, stored, updatedAt, new Date().toISOString(), dirty ? 1 : 0);
+  }
+
+  /** Everyone prints the stamp; only the super admin gets the signature. */
+  getDocumentMarks(): DocumentMarks {
+    const actor = this.requireAuthenticatedUser();
+    return {
+      cachet: this.readDocumentMark("cachet")?.image ?? null,
+      signature: actor.role === "Super admin" ? this.readDocumentMark("signature")?.image ?? null : null,
+    };
+  }
+
+  saveDocumentMark(kind: DocumentMarkKind, image: string | null): DocumentMarks {
+    this.requireSuperAdminAccess("Seul le super administrateur peut changer la signature et le cachet.");
+    assertDocumentMark(kind, image);
+    this.writeDocumentMark(kind, image, null, true);
+    this.logAction(
+      this.getActorUserId(),
+      image ? "update" : "delete",
+      "document_marks",
+      0,
+      `${kind === "signature" ? "Signature" : "Cachet"} des documents : image ${image ? "enregistree" : "supprimee"}`
+    );
+    return this.getDocumentMarks();
+  }
+
+  listDocumentMarksToSend() {
+    if (this.requireAuthenticatedUser().role !== "Super admin") return [];
+    return (["signature", "cachet"] as const).flatMap((kind) => {
+      const mark = this.readDocumentMark(kind);
+      return mark && mark.row.dirty && !mark.unreadable ? [{ kind, image: mark.image, changedAt: mark.row.changed_at }] : [];
+    });
+  }
+
+  finishDocumentMarkSend(kind: DocumentMarkKind, changedAt: string, updatedAt: string) {
+    this.requireSuperAdminAccess("Seul le super administrateur peut envoyer la signature et le cachet.");
+    // Changed again while it was being sent: still to send.
+    this.db.prepare("UPDATE document_marks SET dirty = 0, updated_at = ? WHERE kind = ? AND changed_at = ?").run(updatedAt, kind, changedAt);
+  }
+
+  listDocumentMarkVersions(): Array<{ kind: DocumentMarkKind; updatedAt: string | null }> {
+    this.requireAuthenticatedUser();
+    return (["signature", "cachet"] as const).map((kind) => {
+      const mark = this.readDocumentMark(kind);
+      // Unreadable after a Windows account change: asked again from the cloud.
+      return { kind, updatedAt: mark && !mark.unreadable ? mark.row.updated_at : null };
+    });
+  }
+
+  /** Image received from the cloud. A change made here and not sent yet is kept. */
+  storeDocumentMark(kind: DocumentMarkKind, image: string | null, updatedAt: string) {
+    const actor = this.requireAuthenticatedUser();
+    assertDocumentMark(kind, image);
+    if (kind === "signature" && actor.role !== "Super admin") return;
+    const current = this.readDocumentMark(kind);
+    if (current?.row.dirty && !current.unreadable) return;
+    this.writeDocumentMark(kind, image, updatedAt, false);
   }
 
   /** Purchase orders to suppliers: the order, then one line per article. */
@@ -2180,6 +2491,10 @@ export class LocalDatabase {
   getPendingSyncOverview(): SyncPendingOverview {
     const sessionUser = this.sessionUserId ? this.getUserRowById(this.sessionUserId) : undefined;
     const buckets: SyncConflictBucket[] = countLocalChanges(this.db, { includeUsers: sessionUser?.role === "Super admin" });
+    if (sessionUser?.role === "Super admin") {
+      const marks = this.listDocumentMarksToSend().length;
+      if (marks > 0) buckets.push({ key: "document_marks", label: "document_marks", count: marks });
+    }
     if (canManagePurchaseOrders(sessionUser?.role)) {
       const files = this.listPurchaseOrderFileTransfers().length;
       if (files > 0) buckets.push({ key: "purchase_order_files", label: "purchase_order_files", count: files });
@@ -2250,6 +2565,8 @@ export class LocalDatabase {
       purchaseOrders: this.db.prepare("SELECT id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, NULL as user_id FROM purchase_orders ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       purchaseOrderItems: this.db.prepare("SELECT id, order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note, quoted_price, quoted_lot_price, quoted_lot_size FROM purchase_order_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       purchaseOrderFiles: this.db.prepare("SELECT id, order_id, file_name, mime_type, size_bytes, storage_path, added_at, NULL as user_id FROM purchase_order_files ORDER BY id ASC").all() as Array<Record<string, unknown>>,
+      proformas: this.db.prepare("SELECT id, reference, client_name, client_phone, valid_until, note, created_at, NULL as user_id FROM proformas ORDER BY id ASC").all() as Array<Record<string, unknown>>,
+      proformaItems: this.db.prepare("SELECT id, proforma_id, product_id, service_id, item_name, unit, pack_label, pack_size, quantity, unit_price FROM proforma_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       saleItems: this.db.prepare("SELECT id, sale_id, product_id, quantity, unit_price, line_total, pack_label, pack_count, pack_size FROM sale_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       saleServiceItems: this.db.prepare("SELECT id, sale_id, service_id, quantity, unit_price, line_total FROM sale_service_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       cybercafeSales: this.db.prepare("SELECT id, tariff_id, quantity, unit_price, total_amount, sold_at, payment_method, note, user_id FROM cybercafe_sales ORDER BY id ASC").all() as Array<Record<string, unknown>>,
@@ -2285,6 +2602,8 @@ export class LocalDatabase {
     }));
 
     const replaceTransaction = this.db.transaction(() => {
+      this.db.prepare("DELETE FROM proforma_items").run();
+      this.db.prepare("DELETE FROM proformas").run();
       this.db.prepare("DELETE FROM purchase_order_files").run();
       this.db.prepare("DELETE FROM purchase_order_items").run();
       this.db.prepare("DELETE FROM purchase_orders").run();
@@ -2351,6 +2670,14 @@ export class LocalDatabase {
         INSERT INTO purchase_orders (id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, user_id)
         VALUES (@id, @reference, @supplier, @status, @note, @created_at, @sent_at, @received_at, @receipts_count, @quoted_at, @quote_note, @user_id)
       `);
+      const insertProformas = this.db.prepare(`
+        INSERT INTO proformas (id, reference, client_name, client_phone, valid_until, note, created_at, user_id)
+        VALUES (@id, @reference, @client_name, @client_phone, @valid_until, @note, @created_at, @user_id)
+      `);
+      const insertProformaItems = this.db.prepare(`
+        INSERT INTO proforma_items (id, proforma_id, product_id, service_id, item_name, unit, pack_label, pack_size, quantity, unit_price)
+        VALUES (@id, @proforma_id, @product_id, @service_id, @item_name, @unit, @pack_label, @pack_size, @quantity, @unit_price)
+      `);
       const insertPurchaseOrderFiles = this.db.prepare(`
         INSERT INTO purchase_order_files (id, order_id, file_name, mime_type, size_bytes, storage_path, added_at, user_id)
         VALUES (@id, @order_id, @file_name, @mime_type, @size_bytes, @storage_path, @added_at, @user_id)
@@ -2411,6 +2738,8 @@ export class LocalDatabase {
       (snapshot.stockMovements ?? []).forEach((row) => insertStockMovements.run(toSqliteParams(insertStockMovements, row)));
       (snapshot.purchaseOrders ?? []).forEach((row) => insertPurchaseOrders.run(toSqliteParams(insertPurchaseOrders, row)));
       (snapshot.purchaseOrderItems ?? []).forEach((row) => insertPurchaseOrderItems.run(toSqliteParams(insertPurchaseOrderItems, row)));
+      (snapshot.proformas ?? []).forEach((row) => insertProformas.run(toSqliteParams(insertProformas, row)));
+      (snapshot.proformaItems ?? []).forEach((row) => insertProformaItems.run(toSqliteParams(insertProformaItems, row)));
       (snapshot.purchaseOrderFiles ?? []).forEach((row) => insertPurchaseOrderFiles.run(toSqliteParams(insertPurchaseOrderFiles, row)));
       const importedAt = new Date().toISOString();
       (snapshot.auditLogs ?? []).forEach((row) => insertAuditLogs.run(toSqliteParams(insertAuditLogs, { ...row, synced_at: importedAt })));
@@ -3929,6 +4258,8 @@ export class LocalDatabase {
       replenishments: "Reapprovisionnement",
       debt_payments: "Versement",
       purchase_orders: "Bon de commande",
+      document_marks: "Signature et cachet",
+      proformas: "Proforma",
     };
 
     const label = labelMap[targetTable] ?? targetTable;
