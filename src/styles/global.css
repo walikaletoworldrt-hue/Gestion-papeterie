@@ -3917,6 +3917,11 @@ button.dashboard-alert-chip {
   width: 7rem;
 }
 
+.orders-editor-table .proforma-unit-input {
+  min-width: 8rem;
+  margin-top: 0.35rem;
+}
+
 .client-docs-note {
   padding: 0.5rem 0.75rem;
   border-left: 4px solid #d98b16;

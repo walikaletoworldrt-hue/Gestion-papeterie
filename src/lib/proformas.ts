@@ -5,11 +5,14 @@
 import type { CompanyInfo, DocumentCurrency, DocumentMarks, Product, Proforma, ProformaDraft, ProformaItem, Service } from "../types";
 import { COMPANY_NAME, companyInfoHtml, DEFAULT_COMPANY_INFO } from "./company";
 import { DOCUMENT_MARKS_CSS, documentMarksHtml } from "./document-marks";
-import { hasPack } from "./packaging";
-import { fcToUsd, formatMoney, normalizeRate, rateText } from "./currency";
+import { describePack, hasPack } from "./packaging";
+import { fcToUsd, formatMoney, normalizeRate } from "./currency";
 import { formatOrderDate } from "./purchase-orders";
 
 export const PROFORMA_VALIDITY_DAYS = 15;
+
+/** Units offered when typing a proforma line. Any other word can be typed. */
+export const PROFORMA_UNITS = ["Piece", "Boite", "Lot", "Rame", "Paquet", "Carton", "Douzaine", "Kit", "Rouleau", "Flacon", "Sachet", "Kg", "Litre", "Metre", "Service"];
 
 /** Special prices, articles outside the catalogue and deletion. Everyone who sells can make a proforma. */
 export function canPriceAndDeleteProformas(role: string | null | undefined) {
@@ -79,7 +82,8 @@ export function normalizeProformaDraft(
         productId: product.id,
         serviceId: null,
         itemName: product.name,
-        unit: product.unit || "piece",
+        // Printed unit chosen on the line (piece, boite, rame...); it does not change the price.
+        unit: clean(line.unit, 30) || (byPack ? describePack(product.packLabel, product.packSize) : product.unit || "piece"),
         packLabel: byPack ? product.packLabel : null,
         packSize: byPack ? Number(product.packSize) : null,
       };
@@ -87,7 +91,7 @@ export function normalizeProformaDraft(
     } else if (line.serviceId) {
       const service = catalogue.services.find((entry) => entry.id === Number(line.serviceId));
       if (!service) throw new Error(`${where} : ce service n'existe plus. Choisissez-en un autre.`);
-      item = { productId: null, serviceId: service.id, itemName: service.name, unit: "service", packLabel: null, packSize: null };
+      item = { productId: null, serviceId: service.id, itemName: service.name, unit: clean(line.unit, 30) || "service", packLabel: null, packSize: null };
       cataloguePrice = inCurrency(Number(service.unitPrice));
     } else {
       const itemName = clean(line.itemName, 160);
@@ -163,7 +167,7 @@ export function buildProformaHtml(proforma: Proforma, options: { logoSrc: string
           <td class="code">${escapeHtml(item.productCode)}</td>
           <td><strong>${escapeHtml(item.itemName)}</strong></td>
           <td class="amount">${item.quantity}</td>
-          <td>${escapeHtml(item.packLabel && item.packSize ? `${item.packLabel} de ${item.packSize}` : item.unit)}</td>
+          <td>${escapeHtml(item.unit)}</td>
           <td class="amount">${formatMoney(item.unitPrice, proforma.currency)}</td>
           <td class="amount">${formatMoney(proformaLineTotal(item), proforma.currency)}</td>
         </tr>`
@@ -200,17 +204,26 @@ export function buildProformaHtml(proforma: Proforma, options: { logoSrc: string
       td.code { width: 80px; color: #425a7a; white-space: nowrap; }
       th.amount, td.amount { text-align: right; white-space: nowrap; }
       .total { display: flex; justify-content: space-between; width: 72mm; margin: 12px 0 0 auto; padding: 10px 12px; border: 1px solid #c9d9ec; border-radius: 10px; background: #eaf2fc; font-size: 16px; font-weight: 700; break-inside: avoid; }
-      .rate { margin: 6px 0 0; text-align: right; color: #5f7391; font-size: 11.5px; }
       .note { margin-top: 12px; padding: 10px 12px; border-left: 4px solid #1567d8; background: #f4f8fd; }
       .closing { display: flex; justify-content: space-between; align-items: flex-end; gap: 18px; margin-top: 16px; break-inside: avoid; }
       .terms { max-width: 95mm; margin: 0; color: #5f7391; font-size: 11.5px; line-height: 1.5; }
       .signature { width: 72mm; text-align: center; color: #425a7a; font-size: 12px; }
       .signature p { margin: 0; padding-top: 5px; border-top: 1px solid #8aa4c4; }
-      .footer { margin-top: 20px; text-align: center; color: #7a8ca6; font-size: 10.5px; }${DOCUMENT_MARKS_CSS}
+      .footer { margin-top: 28px; padding-top: 6px; border-top: 1px solid #d6e4f5; text-align: center; color: #7a8ca6; font-size: 10.5px; }
+      /* Printed: the address sits at the foot of every page, in the bottom margin. */
+      /* Printed: the address sits at the foot of every page; an empty row of the same height keeps the text above it. */
+      .page-frame { width: 100%; border-collapse: collapse; }
+      .page-frame > tbody > tr > td, .page-frame > tfoot > tr > td { padding: 0; border: 0; }
+      .footer-space { height: 0; }
+      @media print {
+        .footer { position: fixed; left: 0; right: 0; bottom: 0; margin: 0; background: #fff; }
+        .footer-space { height: 12mm; }
+      }${DOCUMENT_MARKS_CSS}
       @media print { .sheet { padding: 0; } }
     </style>
   </head>
   <body>
+    <table class="page-frame"><tbody><tr><td>
     <div class="sheet">
       <div class="header">
         <div class="brand">
@@ -241,7 +254,6 @@ export function buildProformaHtml(proforma: Proforma, options: { logoSrc: string
         <tbody>${rows}</tbody>
       </table>
       <div class="total"><span>Total</span><span>${formatMoney(proformaTotal(proforma), proforma.currency)}</span></div>
-      ${proforma.currency === "USD" && proforma.exchangeRate ? `<p class="rate">Montants en dollars americains - ${rateText(proforma.exchangeRate)}</p>` : ""}
       ${proforma.note ? `<div class="note"><strong>Remarque :</strong> ${escapeHtml(proforma.note)}</div>` : ""}
 
       <div class="closing">
@@ -251,8 +263,9 @@ export function buildProformaHtml(proforma: Proforma, options: { logoSrc: string
           <p>Pour ${COMPANY_NAME}</p>
         </div>
       </div>
-      <p class="footer">Q.CampTP, Avenue Kuya, route vers MUBI, en face du Bureau PAM - walikaletoworld.rt@gmail.com</p>
     </div>
+    </td></tr></tbody><tfoot><tr><td><div class="footer-space"></div></td></tr></tfoot></table>
+    <p class="footer">Q.CampTP, Avenue Kuya, route vers MUBI, en face du Bureau PAM - walikaletoworld.rt@gmail.com</p>
     ${options.autoPrint ? `<script>window.addEventListener("load", () => setTimeout(() => { window.focus(); window.print(); }, 150));</script>` : ""}
   </body>
 </html>`;

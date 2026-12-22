@@ -1,7 +1,7 @@
 import { FormEvent, useMemo, useState } from "react";
 import { describePack, hasPack } from "../lib/packaging";
 import { companyInfoFor, describeCompanyInfoChanges } from "../lib/company";
-import { buildProformaHtml, PROFORMA_VALIDITY_DAYS, proformaLineTotal, proformaTotal } from "../lib/proformas";
+import { buildProformaHtml, PROFORMA_UNITS, PROFORMA_VALIDITY_DAYS, proformaLineTotal, proformaTotal } from "../lib/proformas";
 import { currencySymbol, DOCUMENT_CURRENCY_LABELS, fcToUsd, formatMoney, rateText, readSavedRate, saveRate } from "../lib/currency";
 import { formatOrderDate } from "../lib/purchase-orders";
 import { repository } from "../lib/repository";
@@ -130,6 +130,14 @@ export function ProformasTab({
     });
   }
 
+  /** Unit printed by default: the pack ("Rame de 500"), the product's unit, or "service". */
+  function defaultUnit(line: EditorLine) {
+    const product = productOf(line);
+    if (product) return line.byPack && hasPack(product) ? describePack(product.packLabel, product.packSize) : product.unit || "piece";
+    if (serviceOf(line)) return "service";
+    return line.unit || "piece";
+  }
+
   function newLine(currency: DocumentCurrency, rate: string): EditorLine {
     const line: EditorLine = {
       key: lineKey++,
@@ -141,7 +149,7 @@ export function ProformasTab({
       quantity: "1",
       price: "",
     };
-    return { ...line, price: String(cataloguePrice(line, currency, rate) ?? "") };
+    return { ...line, unit: defaultUnit(line), price: String(cataloguePrice(line, currency, rate) ?? "") };
   }
 
   function openNew() {
@@ -184,7 +192,7 @@ export function ProformasTab({
               if (line.key !== key) return line;
               const next = { ...line, ...changes };
               // Another article or another way of selling it: back to the catalogue price.
-              return catalogue ? { ...next, price: String(cataloguePrice(next, current.currency, current.rate) ?? "") } : next;
+              return catalogue ? { ...next, unit: defaultUnit(next), price: String(cataloguePrice(next, current.currency, current.rate) ?? "") } : next;
             }),
           }
         : current
@@ -460,7 +468,7 @@ export function ProformasTab({
                       {item.productCode ? <small className="orders-muted">{item.productCode}</small> : null}
                     </td>
                     <td>
-                      {item.quantity} {item.packLabel ? describePack(item.packLabel, item.packSize) : item.unit}
+                      {item.quantity} {item.unit}
                     </td>
                     <td>{formatMoney(item.unitPrice, detail.currency)}</td>
                     <td>{formatMoney(proformaLineTotal(item), detail.currency)}</td>
@@ -586,7 +594,7 @@ export function ProformasTab({
                   <tr>
                     <th>Code produit</th>
                     <th>Article</th>
-                    <th>Vendu par</th>
+                    <th>Unite</th>
                     <th>Quantite</th>
                     <th>Prix ({currencySymbol(editor.currency)})</th>
                     <th>Montant</th>
@@ -644,13 +652,6 @@ export function ProformasTab({
                                 maxLength={160}
                                 readOnly={!canPriceAndDelete}
                               />
-                              <input
-                                value={line.unit}
-                                onChange={(event) => updateLine(line.key, { unit: event.target.value })}
-                                placeholder="Unite"
-                                maxLength={30}
-                                readOnly={!canPriceAndDelete}
-                              />
                             </div>
                           ) : null}
                         </td>
@@ -664,9 +665,16 @@ export function ProformasTab({
                               <option value="unit">{product.unit || "piece"}</option>
                               <option value="pack">{describePack(product.packLabel, product.packSize)}</option>
                             </select>
-                          ) : (
-                            <span>{product?.unit || (service ? "service" : line.unit || "piece")}</span>
-                          )}
+                          ) : null}
+                          <input
+                            className="proforma-unit-input"
+                            list="proforma-units"
+                            value={line.unit}
+                            onChange={(event) => updateLine(line.key, { unit: event.target.value })}
+                            placeholder="Piece, boite, rame..."
+                            maxLength={30}
+                            aria-label="Unite imprimee"
+                          />
                         </td>
                         <td>
                           <input
@@ -715,6 +723,11 @@ export function ProformasTab({
                 </tfoot>
               </table>
             </div>
+            <datalist id="proforma-units">
+              {PROFORMA_UNITS.map((unit) => (
+                <option key={unit} value={unit} />
+              ))}
+            </datalist>
             <button className="ghost-btn" type="button" onClick={() => setEditor((current) => (current ? { ...current, lines: [...current.lines, newLine(current.currency, current.rate)] } : current))}>
               + Ajouter un article
             </button>
