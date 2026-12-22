@@ -4,7 +4,7 @@ import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { LocalDatabase } from "./database";
 import { buildInvoiceHtml } from "./invoice-template";
 import { COMPANY_NAME } from "../src/lib/company";
-import type { DocumentMarkKind, ProformaDraft, SyncSnapshot } from "../src/types";
+import type { ClientDocumentProfileDraft, DocumentCurrency, DocumentMarkKind, ProformaDraft, SyncSnapshot } from "../src/types";
 import type { RowSyncPulledChanges, RowSyncPushedRow } from "../src/lib/row-sync-schema";
 import type {
   ClientDraft,
@@ -56,6 +56,12 @@ function getInvoiceMarks(signed: boolean) {
 
 function registerIpc() {
   ipcMain.handle("proformas:list", () => database.listProformas());
+  ipcMain.handle("sales:invoice-currency", (_event, saleId: number, currency: DocumentCurrency, rate: number | null) =>
+    database.setSaleInvoiceCurrency(saleId, currency, rate)
+  );
+  ipcMain.handle("client-docs:list", () => database.listClientDocumentProfiles());
+  ipcMain.handle("client-docs:save", (_event, draft: ClientDocumentProfileDraft) => database.saveClientDocumentProfile(draft));
+  ipcMain.handle("client-docs:delete", (_event, id: number) => database.deleteClientDocumentProfile(id));
   ipcMain.handle("proformas:save", (_event, draft: ProformaDraft) => database.saveProforma(draft));
   ipcMain.handle("proformas:delete", (_event, ids: number[]) => database.deleteProformas(ids));
   ipcMain.handle("marks:get", () => database.getDocumentMarks());
@@ -122,7 +128,7 @@ function registerIpc() {
         return false;
       }
 
-      await createDocumentWindow(buildInvoiceHtml(sale, getAppRoot(), { interactive: true, marks: getInvoiceMarks(Boolean(signed)) }), {
+      await createDocumentWindow(buildInvoiceHtml(sale, getAppRoot(), { interactive: true, marks: getInvoiceMarks(Boolean(signed)), info: database.getCompanyInfoFor(sale.clientName) }), {
         show: true,
         title: `Facture ${sale.reference}`,
       });
@@ -139,7 +145,7 @@ function registerIpc() {
         return false;
       }
 
-      await createDocumentWindow(buildInvoiceHtml(sale, getAppRoot(), { interactive: true, format: "receipt80mm" }), {
+      await createDocumentWindow(buildInvoiceHtml(sale, getAppRoot(), { interactive: true, format: "receipt80mm", info: database.getCompanyInfoFor(sale.clientName) }), {
         show: true,
         title: `Ticket ${sale.reference}`,
         width: 420,
@@ -162,7 +168,7 @@ function registerIpc() {
       const baseFilePath = path.join(downloadsPath, `${sale.reference}.pdf`);
       const filePath = await getAvailablePdfPath(baseFilePath);
 
-      const win = await createDocumentWindow(buildInvoiceHtml(sale, getAppRoot(), { marks: getInvoiceMarks(Boolean(signed)) }));
+      const win = await createDocumentWindow(buildInvoiceHtml(sale, getAppRoot(), { marks: getInvoiceMarks(Boolean(signed)), info: database.getCompanyInfoFor(sale.clientName) }));
 
       try {
         await waitForWindowReady(win);
@@ -196,7 +202,7 @@ function registerIpc() {
       const baseFilePath = path.join(downloadsPath, `${sale.reference}-ticket-80mm.pdf`);
       const filePath = await getAvailablePdfPath(baseFilePath);
       const estimatedHeight = Math.max(180000, 115000 + sale.items.length * 14000);
-      const win = await createDocumentWindow(buildInvoiceHtml(sale, getAppRoot(), { format: "receipt80mm" }), {
+      const win = await createDocumentWindow(buildInvoiceHtml(sale, getAppRoot(), { format: "receipt80mm", info: database.getCompanyInfoFor(sale.clientName) }), {
         width: 420,
         height: 960,
       });

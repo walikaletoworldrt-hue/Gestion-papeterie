@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { DocumentMarks, SaleDetail } from "../src/types";
+import type { CompanyInfo, DocumentMarks, SaleDetail } from "../src/types";
+import { companyInfoHtml, DEFAULT_COMPANY_INFO } from "../src/lib/company";
+import { invoiceMoney, rateText } from "../src/lib/currency";
 import { DOCUMENT_MARKS_CSS, documentMarksHtml, NO_DOCUMENT_MARKS } from "../src/lib/document-marks";
-import { COMPANY_ID_NAT, COMPANY_NAME, COMPANY_RCCM } from "../src/lib/company";
+import { COMPANY_NAME } from "../src/lib/company";
 import { creditDocumentLines, paymentMethodLabel } from "../src/lib/credit";
 import { saleLineDisplay } from "../src/lib/packaging";
 
@@ -49,15 +51,18 @@ function buildToolbar(format: InvoiceFormat) {
   `;
 }
 
-function buildA4Markup(sale: SaleDetail, logoDataUri: string, marks: DocumentMarks) {
+function buildA4Markup(sale: SaleDetail, logoDataUri: string, marks: DocumentMarks, info: CompanyInfo) {
+  // In dollars when chosen for this sale; the 80 mm ticket stays in francs.
+  const money = invoiceMoney(sale);
+  const amount = (value: number) => money.format(value, formatCurrency);
   const rows = sale.items
     .map(
       (item) => `
         <tr>
           <td>${escapeHtml(saleLineDisplay(item).name)}</td>
           <td>${escapeHtml(saleLineDisplay(item).quantity)}</td>
-          <td>${formatCurrency(saleLineDisplay(item).unitPrice)}</td>
-          <td>${formatCurrency(item.lineTotal)}</td>
+          <td>${amount(saleLineDisplay(item).unitPrice)}</td>
+          <td>${amount(item.lineTotal)}</td>
         </tr>
       `
     )
@@ -71,10 +76,7 @@ function buildA4Markup(sale: SaleDetail, logoDataUri: string, marks: DocumentMar
           <div>
             <h1>${COMPANY_NAME}</h1>
             <div class="company-meta">
-              <p><strong>N° RCCM :</strong> ${COMPANY_RCCM}</p>
-              <p><strong>Id. Nat :</strong> ${COMPANY_ID_NAT}</p>
-              <p><strong>N° Impôt :</strong> 01-G4701-N66</p>
-              <p><strong>Contact :</strong> +243 812681339</p>
+              ${companyInfoHtml(info, { style: "bold" })}
             </div>
           </div>
         </div>
@@ -113,19 +115,20 @@ function buildA4Markup(sale: SaleDetail, logoDataUri: string, marks: DocumentMar
       <div class="total-box">
         <div class="total-row">
           <span>Total</span>
-          <strong>${formatCurrency(sale.amount)}</strong>
+          <strong>${amount(sale.amount)}</strong>
         </div>
         ${creditDocumentLines(sale)
           .map(
             (line) => `
         <div class="total-row credit-row${line.strong ? " credit-due" : ""}">
           <span>${escapeHtml(line.label)}</span>
-          <strong>${line.amount !== undefined ? formatCurrency(line.amount) : escapeHtml(line.text ?? "")}</strong>
+          <strong>${line.amount !== undefined ? amount(line.amount) : escapeHtml(line.text ?? "")}</strong>
         </div>`
           )
           .join("")}
       </div>
 
+      ${money.rate ? `<p class="rate-note">Montants en dollars americains - ${rateText(money.rate)}</p>` : ""}
       <div class="invoice-signature">
         ${documentMarksHtml(marks)}
         <p>Pour ${COMPANY_NAME}</p>
@@ -142,7 +145,7 @@ function buildA4Markup(sale: SaleDetail, logoDataUri: string, marks: DocumentMar
   `;
 }
 
-function buildReceiptMarkup(sale: SaleDetail, logoDataUri: string) {
+function buildReceiptMarkup(sale: SaleDetail, logoDataUri: string, info: CompanyInfo) {
   const rows = sale.items
     .map(
       (item) => `
@@ -164,9 +167,7 @@ function buildReceiptMarkup(sale: SaleDetail, logoDataUri: string) {
         <h1>${COMPANY_NAME}</h1>
         <p>Q.CampTP, Avenue Kuya, route vers MUBI</p>
         <p>En face du Bureau PAM</p>
-        <p>+243 812681339</p>
-        <p>RCCM : ${COMPANY_RCCM}</p>
-        <p>Id. Nat : ${COMPANY_ID_NAT}</p>
+        ${companyInfoHtml(info, { style: "plain", fields: ["phone", "rccm", "idNat"] })}
       </div>
 
       <div class="receipt-separator"></div>
@@ -215,12 +216,15 @@ export function buildInvoiceHtml(
     interactive?: boolean;
     format?: InvoiceFormat;
     marks?: DocumentMarks;
+    /** Numbers printed for this client (some clients get other numbers, or none). */
+    info?: CompanyInfo;
   }
 ) {
   const format = options?.format ?? "a4";
   const logoDataUri = getLogoDataUri(appRoot);
   const toolbar = options?.interactive ? buildToolbar(format) : "";
-  const markup = format === "receipt80mm" ? buildReceiptMarkup(sale, logoDataUri) : buildA4Markup(sale, logoDataUri, options?.marks ?? NO_DOCUMENT_MARKS);
+  const markup = format === "receipt80mm" ? buildReceiptMarkup(sale, logoDataUri, options?.info ?? DEFAULT_COMPANY_INFO)
+      : buildA4Markup(sale, logoDataUri, options?.marks ?? NO_DOCUMENT_MARKS, options?.info ?? DEFAULT_COMPANY_INFO);
 
   return `
     <!DOCTYPE html>
@@ -394,6 +398,7 @@ export function buildInvoiceHtml(
             color: #b42318;
             font-size: 15px;
           }
+          .rate-note { margin: 8px 0 0; text-align: right; color: #4e647f; font-size: 12px; }
           .invoice-signature { width: 72mm; margin: 14px 0 0 auto; text-align: center; break-inside: avoid; }
           .invoice-signature p { margin: 0; padding-top: 5px; border-top: 1px solid #8aa4c4; color: #4e647f; font-size: 12px; }
           ${DOCUMENT_MARKS_CSS}

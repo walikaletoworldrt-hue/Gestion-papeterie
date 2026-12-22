@@ -1,11 +1,13 @@
 import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
 import { EmptyState, Modal } from "./components/ui";
+import { ClientDocumentsPanel } from "./components/ClientDocumentsPanel";
 import { DocumentMarksPanel } from "./components/DocumentMarksPanel";
 import { PurchaseOrdersTab } from "./components/PurchaseOrdersTab";
 import { ProformasTab } from "./components/ProformasTab";
 import { NO_DOCUMENT_MARKS } from "./lib/document-marks";
+import { normalizeRate, readSavedRate, saveRate } from "./lib/currency";
 import { canPriceAndDeleteProformas } from "./lib/proformas";
-import type { DocumentMarks, Proforma } from "./types";
+import type { ClientDocumentProfile, DocumentCurrency, DocumentMarks, Proforma } from "./types";
 import { pendingUnitsByProduct, suggestOrderQuantity } from "./lib/purchase-orders";
 import brandLogo from "../img/logo-walikale1.png";
 // Same logo without the white margins, so it reads well at small sizes on screen.
@@ -15,7 +17,7 @@ import { toLocalDay } from "./lib/sale-client";
 import { isNetworkErrorMessage } from "./lib/audit-source";
 import { describePack, hasPack, saleLineDisplay, unitsRequestedByProduct } from "./lib/packaging";
 import { CREDIT_PAYMENT_METHOD, canSellOnCredit, formatDayFr, isDebtOverdue, paymentMethodLabel, roundMoney } from "./lib/credit";
-import { COMPANY_ID_NAT, COMPANY_LEGAL_LINE, COMPANY_NAME, COMPANY_RCCM } from "./lib/company";
+import { COMPANY_ID_NAT, COMPANY_LEGAL_LINE, COMPANY_NAME, COMPANY_RCCM, describeCompanyInfoChanges } from "./lib/company";
 import type {
   DebtPayment,
   ActivityHistoryItem,
@@ -1052,9 +1054,12 @@ export default function App() {
   const [debtPayments, setDebtPayments] = useState<DebtPayment[]>([]);
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
   const [proformas, setProformas] = useState<Proforma[]>([]);
+  const [clientProfiles, setClientProfiles] = useState<ClientDocumentProfile[]>([]);
   const [documentMarks, setDocumentMarks] = useState<DocumentMarks>(NO_DOCUMENT_MARKS);
   // Off at each start: signing a document stays a choice.
   const [signDocuments, setSignDocuments] = useState(false);
+  // Currency of the A4 invoice being printed (the sale stays in francs).
+  const [invoiceMoneyDraft, setInvoiceMoneyDraft] = useState<{ currency: DocumentCurrency; rate: string }>({ currency: "CDF", rate: "" });
   const [saleCreditDraft, setSaleCreditDraft] = useState({ phone: "", amountPaid: "", dueDate: "" });
   const [debtPaymentDraft, setDebtPaymentDraft] = useState<{ saleId: number; amount: string; paymentMethod: string; note: string } | null>(null);
   const [debtPaymentError, setDebtPaymentError] = useState("");
@@ -1369,6 +1374,7 @@ export default function App() {
       repository.listPurchaseOrders(),
       repository.getDocumentMarks(),
       repository.listProformas(),
+      repository.listClientDocumentProfiles(),
     ]);
 
     const errors = settled
@@ -1410,6 +1416,7 @@ export default function App() {
     setDebtPayments(nextDebtPayments);
     setPurchaseOrders(nextPurchaseOrders);
     setProformas(settled[18].status === "fulfilled" ? settled[18].value : []);
+    setClientProfiles(settled[19].status === "fulfilled" ? settled[19].value : []);
     setDocumentMarks(settled[17].status === "fulfilled" ? settled[17].value : NO_DOCUMENT_MARKS);
     setActivityHistory(nextActivityHistory);
     setMetrics(nextMetrics);
@@ -3897,8 +3904,24 @@ export default function App() {
   async function handleSelectSale(saleId: number) {
     const detail = await repository.getSaleDetail(saleId);
     setSelectedSaleDetail(detail);
+    setInvoiceMoneyDraft({
+      currency: detail?.invoiceCurrency === "USD" ? "USD" : "CDF",
+      rate: String(detail?.invoiceRate ?? readSavedRate() ?? ""),
+    });
     setInvoiceMessage("");
     setActiveModal("saleDetail");
+  }
+
+  /** Saves the currency chosen for this sale's A4 invoice, so a reprint gives the same invoice. */
+  async function applyInvoiceMoney() {
+    if (!selectedSaleDetail) return;
+    const currency = invoiceMoneyDraft.currency;
+    const rate = currency === "USD" ? normalizeRate(invoiceMoneyDraft.rate) : null;
+    const savedCurrency = selectedSaleDetail.invoiceCurrency === "USD" ? "USD" : "CDF";
+    if (currency === savedCurrency && rate === (selectedSaleDetail.invoiceRate ?? null)) return;
+    const updated = await repository.setSaleInvoiceCurrency(selectedSaleDetail.id, currency, rate);
+    if (rate) saveRate(rate);
+    if (updated) setSelectedSaleDetail(updated);
   }
 
   async function handlePrintInvoice() {
@@ -3907,6 +3930,7 @@ export default function App() {
     }
 
     try {
+      await applyInvoiceMoney();
       const success = await repository.printSaleInvoice(selectedSaleDetail.id, signDocuments);
       setInvoiceMessage(success ? "La fenetre de facture a ete ouverte avec les actions d'impression." : "Impossible d'imprimer cette facture.");
       showToast(
@@ -3926,6 +3950,7 @@ export default function App() {
     }
 
     try {
+      await applyInvoiceMoney();
       const result = await repository.exportSalePdf(selectedSaleDetail.id, signDocuments);
       setInvoiceMessage(result ? `PDF exporte: ${result}` : "Export PDF annule ou impossible.");
       showToast(result ? "success" : "info", result ? `PDF exporte: ${result}` : "Export PDF annule ou impossible.");
@@ -5234,6 +5259,7 @@ export default function App() {
             products={products}
             services={services}
             clients={clients}
+            clientProfiles={clientProfiles}
             canPriceAndDelete={canPriceAndDeleteProformas(currentUser?.role)}
             logoSrc={new URL(brandLogo, window.location.href).href}
             documentMarks={documentMarks}
@@ -5582,6 +5608,16 @@ export default function App() {
 
         {activeTab === "utilisateurs" && isSuperAdmin && (
           <DocumentMarksPanel marks={documentMarks} onMarksChange={setDocumentMarks} showToast={showToast} askConfirmation={askConfirmation} />
+        )}
+
+        {activeTab === "utilisateurs" && isSuperAdmin && (
+          <ClientDocumentsPanel
+            profiles={clientProfiles}
+            clients={clients}
+            onProfilesChange={setClientProfiles}
+            showToast={showToast}
+            askConfirmation={askConfirmation}
+          />
         )}
 
         {activeTab === "utilisateurs" && isSuperAdmin && (
@@ -6992,6 +7028,11 @@ export default function App() {
               <span>Paiement: {paymentMethodLabel(selectedSaleDetail.paymentMethod)}</span>
               <span>Total: {formatCurrency(selectedSaleDetail.amount)}</span>
             </div>
+            {describeCompanyInfoChanges(selectedSaleDetail.clientName, clientProfiles) ? (
+              <p className="orders-help client-docs-note">
+                Pour ce client : {describeCompanyInfoChanges(selectedSaleDetail.clientName, clientProfiles)}.
+              </p>
+            ) : null}
             {selectedSaleDetail.isCredit ? (
               <div className="sale-credit-detail">
                 <div className="sale-credit-detail-row">
@@ -7018,6 +7059,40 @@ export default function App() {
                 ) : null}
               </div>
             ) : null}
+            <div className="invoice-money-row">
+              <label>
+                Facture A4 en
+                <select
+                  value={invoiceMoneyDraft.currency}
+                  onChange={(event) => {
+                    const currency = event.target.value as DocumentCurrency;
+                    setInvoiceMoneyDraft((current) => ({ ...current, currency }));
+                  }}
+                >
+                  <option value="CDF">Francs (FC)</option>
+                  <option value="USD">Dollars ($)</option>
+                </select>
+              </label>
+              {invoiceMoneyDraft.currency === "USD" ? (
+                <label>
+                  Taux : 1 $ =
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={invoiceMoneyDraft.rate}
+                    onChange={(event) => {
+                      const rate = event.target.value;
+                      setInvoiceMoneyDraft((current) => ({ ...current, rate }));
+                    }}
+                    placeholder="2850"
+                    aria-label="Taux du dollar"
+                  />
+                  FC
+                </label>
+              ) : null}
+              <small className="orders-muted">La vente reste comptee en francs. Le ticket 80 mm reste en francs.</small>
+            </div>
             {documentMarks.signature ? (
               <label className="marks-check">
                 <input type="checkbox" checked={signDocuments} onChange={(event) => setSignDocuments(event.target.checked)} />

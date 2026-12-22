@@ -1,10 +1,12 @@
 import { FormEvent, useMemo, useState } from "react";
 import { describePack, hasPack } from "../lib/packaging";
+import { companyInfoFor, describeCompanyInfoChanges } from "../lib/company";
 import { buildProformaHtml, PROFORMA_VALIDITY_DAYS, proformaLineTotal, proformaTotal } from "../lib/proformas";
-import { formatOrderDate, formatPrice } from "../lib/purchase-orders";
+import { currencySymbol, DOCUMENT_CURRENCY_LABELS, fcToUsd, formatMoney, rateText, readSavedRate, saveRate } from "../lib/currency";
+import { formatOrderDate } from "../lib/purchase-orders";
 import { repository } from "../lib/repository";
 import { toLocalDay } from "../lib/sale-client";
-import type { Client, DocumentMarks, Product, Proforma, Service } from "../types";
+import type { Client, ClientDocumentProfile, DocumentCurrency, DocumentMarks, Product, Proforma, Service } from "../types";
 import { EmptyState, Modal } from "./ui";
 
 type ConfirmRequest = {
@@ -20,6 +22,8 @@ type Props = {
   products: Product[];
   services: Service[];
   clients: Client[];
+  /** Clients who get other numbers on their documents. */
+  clientProfiles: ClientDocumentProfile[];
   /** Administrators: special prices, articles outside the catalogue, deletion. */
   canPriceAndDelete: boolean;
   logoSrc: string;
@@ -32,9 +36,9 @@ type Props = {
 };
 
 /** One line being typed. choice: "p12" = product 12, "s3" = service 3, "" = article outside the catalogue. */
-type EditorLine = { key: number; choice: string; itemName: string; unit: string; byPack: boolean; quantity: string; price: string };
+type EditorLine = { key: number; code: string; choice: string; itemName: string; unit: string; byPack: boolean; quantity: string; price: string };
 
-type EditorState = { id?: number; reference?: string; clientName: string; clientPhone: string; validUntil: string; note: string; lines: EditorLine[] };
+type EditorState = { id?: number; reference?: string; currency: DocumentCurrency; rate: string; clientName: string; clientPhone: string; validUntil: string; note: string; lines: EditorLine[] };
 
 const AGE_FILTERS = [
   { months: 0, label: "Toutes les proformas" },
@@ -57,6 +61,7 @@ export function ProformasTab({
   products,
   services,
   clients,
+  clientProfiles,
   canPriceAndDelete,
   logoSrc,
   documentMarks,
@@ -97,15 +102,38 @@ export function ProformasTab({
   const productOf = (line: EditorLine) => (line.choice.startsWith("p") ? products.find((entry) => entry.id === Number(line.choice.slice(1))) : undefined);
   const serviceOf = (line: EditorLine) => (line.choice.startsWith("s") ? services.find((entry) => entry.id === Number(line.choice.slice(1))) : undefined);
 
-  function cataloguePrice(line: EditorLine) {
+  /** Catalogue price, in dollars when the proforma is in dollars. */
+  function cataloguePrice(line: EditorLine, currency: DocumentCurrency, rate: string) {
     const product = productOf(line);
-    if (product) return line.byPack ? Number(product.packPrice) : product.sellingPrice;
-    return serviceOf(line)?.unitPrice ?? null;
+    const francs = product ? (line.byPack ? Number(product.packPrice) : product.sellingPrice) : serviceOf(line)?.unitPrice ?? null;
+    if (francs === null || currency === "CDF") return francs;
+    return Number(rate) > 0 ? fcToUsd(francs, Number(rate)) : null;
   }
 
-  function newLine(): EditorLine {
+  /** Other currency or other rate: catalogue prices are converted again, prices typed by hand are converted. */
+  function changeMoney(changes: { currency?: DocumentCurrency; rate?: string }) {
+    setEditor((current) => {
+      if (!current) return current;
+      const currency = changes.currency ?? current.currency;
+      const rate = changes.rate ?? current.rate;
+      const lines = current.lines.map((line) => {
+        if (productOf(line) || serviceOf(line)) {
+          const price = cataloguePrice(line, currency, rate);
+          return { ...line, price: price === null ? "" : String(price) };
+        }
+        const price = Number(line.price);
+        if (!(price > 0) || currency === current.currency) return line;
+        if (currency === "USD") return Number(rate) > 0 ? { ...line, price: String(fcToUsd(price, Number(rate))) } : line;
+        return Number(current.rate) > 0 ? { ...line, price: String(Math.round(price * Number(current.rate) * 100) / 100) } : line;
+      });
+      return { ...current, currency, rate, lines };
+    });
+  }
+
+  function newLine(currency: DocumentCurrency, rate: string): EditorLine {
     const line: EditorLine = {
       key: lineKey++,
+      code: "",
       choice: sortedProducts[0] ? `p${sortedProducts[0].id}` : sortedServices[0] ? `s${sortedServices[0].id}` : "",
       itemName: "",
       unit: "piece",
@@ -113,12 +141,13 @@ export function ProformasTab({
       quantity: "1",
       price: "",
     };
-    return { ...line, price: String(cataloguePrice(line) ?? "") };
+    return { ...line, price: String(cataloguePrice(line, currency, rate) ?? "") };
   }
 
   function openNew() {
     setEditorError("");
-    setEditor({ clientName: "", clientPhone: "", validUntil: dayPlus(PROFORMA_VALIDITY_DAYS), note: "", lines: [newLine()] });
+    const rate = String(readSavedRate() ?? "");
+    setEditor({ currency: "CDF", rate, clientName: "", clientPhone: "", validUntil: dayPlus(PROFORMA_VALIDITY_DAYS), note: "", lines: [newLine("CDF", rate)] });
   }
 
   function openEdit(proforma: Proforma) {
@@ -131,8 +160,11 @@ export function ProformasTab({
       clientPhone: proforma.clientPhone,
       validUntil: proforma.validUntil ?? dayPlus(PROFORMA_VALIDITY_DAYS),
       note: proforma.note,
+      currency: proforma.currency,
+      rate: String(proforma.exchangeRate ?? readSavedRate() ?? ""),
       lines: proforma.items.map((item) => ({
         key: lineKey++,
+        code: item.productCode,
         choice: item.productId ? `p${item.productId}` : item.serviceId ? `s${item.serviceId}` : "",
         itemName: item.itemName,
         unit: item.unit,
@@ -152,7 +184,7 @@ export function ProformasTab({
               if (line.key !== key) return line;
               const next = { ...line, ...changes };
               // Another article or another way of selling it: back to the catalogue price.
-              return catalogue ? { ...next, price: String(cataloguePrice(next) ?? "") } : next;
+              return catalogue ? { ...next, price: String(cataloguePrice(next, current.currency, current.rate) ?? "") } : next;
             }),
           }
         : current
@@ -171,9 +203,12 @@ export function ProformasTab({
         clientPhone: editor.clientPhone,
         validUntil: editor.validUntil,
         note: editor.note,
+        currency: editor.currency,
+        exchangeRate: editor.currency === "USD" ? Number(editor.rate) : null,
         items: editor.lines.map((line) => ({
           productId: productOf(line)?.id ?? null,
           serviceId: serviceOf(line)?.id ?? null,
+          productCode: line.code,
           itemName: line.itemName,
           unit: line.unit,
           saleUnit: line.byPack ? "pack" : "unit",
@@ -182,6 +217,7 @@ export function ProformasTab({
         })),
       });
       onProformasChange(next);
+      if (editor.currency === "USD") saveRate(Number(editor.rate));
       const saved = editor.id ? next.find((entry) => entry.id === editor.id) : next[0];
       setEditor(null);
       setDetailId(saved?.id ?? null);
@@ -222,6 +258,7 @@ export function ProformasTab({
     return buildProformaHtml(proforma, {
       logoSrc,
       autoPrint,
+      info: companyInfoFor(proforma.clientName, clientProfiles),
       marks: { ...documentMarks, signature: signDocuments ? documentMarks.signature : null },
     });
   }
@@ -341,7 +378,7 @@ export function ProformasTab({
                         {entry.clientPhone ? <small className="orders-muted">{entry.clientPhone}</small> : null}
                       </td>
                       <td>{entry.items.length}</td>
-                      <td>{formatPrice(proformaTotal(entry))}</td>
+                      <td>{formatMoney(proformaTotal(entry), entry.currency)}</td>
                       <td>
                         {formatOrderDate(entry.validUntil)}
                         {isExpired(entry) ? <small className="orders-muted">Expiree</small> : null}
@@ -396,8 +433,15 @@ export function ProformasTab({
               <span>Faite par</span>
               <strong>{detail.userName || "-"}</strong>
             </div>
+            <div>
+              <span>Monnaie</span>
+              <strong>{detail.currency === "USD" && detail.exchangeRate ? `Dollars (${rateText(detail.exchangeRate)})` : "Francs"}</strong>
+            </div>
           </div>
           {detail.note ? <p className="orders-help">Remarque : {detail.note}</p> : null}
+          {describeCompanyInfoChanges(detail.clientName, clientProfiles) ? (
+            <p className="orders-help client-docs-note">Pour ce client : {describeCompanyInfoChanges(detail.clientName, clientProfiles)}.</p>
+          ) : null}
           <div className="table-wrap">
             <table className="orders-table">
               <thead>
@@ -413,19 +457,20 @@ export function ProformasTab({
                   <tr key={item.id}>
                     <td>
                       <strong>{item.itemName}</strong>
+                      {item.productCode ? <small className="orders-muted">{item.productCode}</small> : null}
                     </td>
                     <td>
                       {item.quantity} {item.packLabel ? describePack(item.packLabel, item.packSize) : item.unit}
                     </td>
-                    <td>{formatPrice(item.unitPrice)}</td>
-                    <td>{formatPrice(proformaLineTotal(item))}</td>
+                    <td>{formatMoney(item.unitPrice, detail.currency)}</td>
+                    <td>{formatMoney(proformaLineTotal(item), detail.currency)}</td>
                   </tr>
                 ))}
               </tbody>
               <tfoot>
                 <tr>
                   <th colSpan={3}>Total</th>
-                  <th>{formatPrice(proformaTotal(detail))}</th>
+                  <th>{formatMoney(proformaTotal(detail), detail.currency)}</th>
                 </tr>
               </tfoot>
             </table>
@@ -509,15 +554,41 @@ export function ProformasTab({
                 />
               </label>
             </div>
+            <div className="sales-form-row">
+              <label>
+                Monnaie de la proforma
+                <select value={editor.currency} onChange={(event) => changeMoney({ currency: event.target.value as DocumentCurrency })}>
+                  <option value="CDF">{DOCUMENT_CURRENCY_LABELS.CDF}</option>
+                  <option value="USD">{DOCUMENT_CURRENCY_LABELS.USD}</option>
+                </select>
+              </label>
+              {editor.currency === "USD" ? (
+                <label>
+                  Taux : combien de francs pour 1 $
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={editor.rate}
+                    onChange={(event) => changeMoney({ rate: event.target.value })}
+                    placeholder="Ex. : 2850"
+                    required
+                  />
+                </label>
+              ) : (
+                <span />
+              )}
+            </div>
 
             <div className="table-wrap">
               <table className="orders-table orders-editor-table">
                 <thead>
                   <tr>
+                    <th>Code produit</th>
                     <th>Article</th>
                     <th>Vendu par</th>
                     <th>Quantite</th>
-                    <th>Prix (FC)</th>
+                    <th>Prix ({currencySymbol(editor.currency)})</th>
                     <th>Montant</th>
                     <th aria-label="Retirer" />
                   </tr>
@@ -528,6 +599,16 @@ export function ProformasTab({
                     const service = serviceOf(line);
                     return (
                       <tr key={line.key}>
+                        <td>
+                          <input
+                            className="proforma-code-input"
+                            value={line.code}
+                            onChange={(event) => updateLine(line.key, { code: event.target.value })}
+                            placeholder="Ex. ADAPCOMS2"
+                            maxLength={40}
+                            aria-label="Code produit du client"
+                          />
+                        </td>
                         <td>
                           <select
                             value={product || service ? line.choice : ""}
@@ -610,7 +691,7 @@ export function ProformasTab({
                             aria-label="Prix"
                           />
                         </td>
-                        <td>{formatPrice(proformaLineTotal({ quantity: Number(line.quantity) || 0, unitPrice: Number(line.price) || 0 }))}</td>
+                        <td>{formatMoney(proformaLineTotal({ quantity: Number(line.quantity) || 0, unitPrice: Number(line.price) || 0 }), editor.currency)}</td>
                         <td>
                           <button
                             className="ghost-btn muted"
@@ -628,16 +709,17 @@ export function ProformasTab({
                 </tbody>
                 <tfoot>
                   <tr>
-                    <th colSpan={4}>Total</th>
-                    <th colSpan={2}>{formatPrice(editorTotal)}</th>
+                    <th colSpan={5}>Total</th>
+                    <th colSpan={2}>{formatMoney(editorTotal, editor.currency)}</th>
                   </tr>
                 </tfoot>
               </table>
             </div>
-            <button className="ghost-btn" type="button" onClick={() => setEditor((current) => (current ? { ...current, lines: [...current.lines, newLine()] } : current))}>
+            <button className="ghost-btn" type="button" onClick={() => setEditor((current) => (current ? { ...current, lines: [...current.lines, newLine(current.currency, current.rate)] } : current))}>
               + Ajouter un article
             </button>
             {!canPriceAndDelete ? <p className="orders-help">Les prix sont ceux du catalogue. Un administrateur peut accorder un prix special.</p> : null}
+            <p className="orders-help">Code produit : facultatif, ecrivez le code donne par le client (par exemple celui de son offre). Il est imprime sur la proforma.</p>
             {editorError ? <p className="error-text">{editorError}</p> : null}
             <div className="sales-modern-actions">
               <button className="ghost-btn muted" type="button" disabled={busy} onClick={() => setEditor(null)}>

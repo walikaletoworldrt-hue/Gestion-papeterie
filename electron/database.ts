@@ -37,6 +37,8 @@ import {
 } from "../src/lib/credit";
 import { mergeSaleLines, normalizePackSettings, resolveSaleLine, summarizeSaleLines, unitsRequestedByProduct } from "../src/lib/packaging";
 import { assertDocumentMark, isDocumentMarkImage } from "../src/lib/document-marks";
+import { companyInfoFor, normalizeClientDocumentProfile } from "../src/lib/company";
+import { formatMoney, isDocumentCurrency, normalizeRate, rateText } from "../src/lib/currency";
 import {
   buildProformaReference,
   canPriceAndDeleteProformas,
@@ -72,6 +74,10 @@ import type {
   AppUser,
   DebtPayment,
   DebtPaymentDraft,
+  ClientDocumentProfile,
+  ClientDocumentProfileDraft,
+  CompanyInfo,
+  DocumentCurrency,
   DocumentMarkKind,
   DocumentMarks,
   Proforma,
@@ -661,6 +667,7 @@ export class LocalDatabase {
     this.ensurePurchaseOrderTables();
     this.ensureDocumentMarksTable();
     this.ensureProformaTables();
+    this.ensureClientDocumentProfilesTable();
     this.ensureInventoryCycleSeed();
     this.ensureInvoiceSequenceSettings();
     this.ensureSyncSettings();
@@ -802,6 +809,103 @@ export class LocalDatabase {
     addMissing("sale_items", [["pack_label", "TEXT"], ["pack_count", "INTEGER"], ["pack_size", "INTEGER"]]);
   }
 
+  /** Currency of the A4 invoice of a sale. The sale, the cash and the reports stay in francs. */
+  setSaleInvoiceCurrency(saleId: number, currency: DocumentCurrency, rate: number | null): SaleDetail | null {
+    this.requirePermission("manage_sales");
+    if (!isDocumentCurrency(currency)) {
+      throw new Error("Monnaie inconnue.");
+    }
+    const value = currency === "USD" ? normalizeRate(rate) : null;
+    const sale = this.db.prepare("SELECT reference FROM sales WHERE id = ?").get(saleId) as { reference: string } | undefined;
+    if (!sale) {
+      throw new Error("Vente introuvable. Elle a peut-etre ete supprimee sur un autre poste.");
+    }
+    this.db.prepare("UPDATE sales SET invoice_currency = ?, invoice_rate = ? WHERE id = ?").run(currency, value, saleId);
+    this.logAction(
+      this.getActorUserId(),
+      "update",
+      "sales",
+      saleId,
+      value ? `Facture ${sale.reference} imprimee en dollars (${rateText(value)})` : `Facture ${sale.reference} imprimee en francs`
+    );
+    return this.getSaleDetail(saleId);
+  }
+
+  /** Clients who get other numbers (RCCM, Id. Nat, N° Impot, phone) on their documents, or none. */
+  private ensureClientDocumentProfilesTable() {
+    const existed = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'client_document_profiles'").get();
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS client_document_profiles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        client_key TEXT NOT NULL,
+        client_name TEXT NOT NULL,
+        rccm TEXT,
+        id_nat TEXT,
+        impot TEXT,
+        phone TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_client_document_profiles_key ON client_document_profiles(client_key);
+    `);
+    // Settings made on another PC before this version: read the cloud from the start once to get them.
+    const syncedBefore = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'row_sync_state'").get();
+    if (!existed && syncedBefore) this.db.prepare("UPDATE row_sync_state SET last_pulled_version = 0 WHERE id = 1").run();
+  }
+
+  listClientDocumentProfiles(): ClientDocumentProfile[] {
+    this.requireAuthenticatedUser();
+    return (
+      this.db
+        .prepare("SELECT id, client_key, client_name, rccm, id_nat, impot, phone FROM client_document_profiles ORDER BY client_name COLLATE NOCASE ASC")
+        .all() as Array<{ id: number; client_key: string; client_name: string; rccm: string | null; id_nat: string | null; impot: string | null; phone: string | null }>
+    ).map((row) => ({
+      id: row.id,
+      clientKey: row.client_key,
+      clientName: row.client_name,
+      rccm: row.rccm,
+      idNat: row.id_nat,
+      impot: row.impot,
+      phone: row.phone,
+    }));
+  }
+
+  /** Numbers printed on the documents of this client. */
+  getCompanyInfoFor(clientName: string): CompanyInfo {
+    return companyInfoFor(clientName, this.listClientDocumentProfiles());
+  }
+
+  saveClientDocumentProfile(draft: ClientDocumentProfileDraft): ClientDocumentProfile[] {
+    this.requireSuperAdminAccess("Seul le super administrateur peut changer les informations imprimees pour un client.");
+    const profile = normalizeClientDocumentProfile(draft);
+    const same = this.db.prepare("SELECT id FROM client_document_profiles WHERE client_key = ?").get(profile.clientKey) as { id: number } | undefined;
+    if (same && draft.id && same.id !== draft.id) {
+      throw new Error(`${profile.clientName} a deja ses informations dans la liste : modifiez-les la.`);
+    }
+    const targetId = draft.id ?? same?.id;
+    const values = [profile.clientKey, profile.clientName, profile.rccm, profile.idNat, profile.impot, profile.phone, new Date().toISOString()];
+    if (targetId) {
+      this.db
+        .prepare("UPDATE client_document_profiles SET client_key = ?, client_name = ?, rccm = ?, id_nat = ?, impot = ?, phone = ?, updated_at = ? WHERE id = ?")
+        .run(...values, targetId);
+    } else {
+      this.db
+        .prepare("INSERT INTO client_document_profiles (client_key, client_name, rccm, id_nat, impot, phone, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(...values);
+    }
+    this.logAction(this.getActorUserId(), "update", "client_document_profiles", targetId ?? 0, `Informations imprimees pour le client ${profile.clientName} modifiees`);
+    return this.listClientDocumentProfiles();
+  }
+
+  deleteClientDocumentProfile(id: number): ClientDocumentProfile[] {
+    this.requireSuperAdminAccess("Seul le super administrateur peut changer les informations imprimees pour un client.");
+    const row = this.db.prepare("SELECT client_name FROM client_document_profiles WHERE id = ?").get(id) as { client_name: string } | undefined;
+    if (row) {
+      this.db.prepare("DELETE FROM client_document_profiles WHERE id = ?").run(id);
+      this.logAction(this.getActorUserId(), "delete", "client_document_profiles", id, `Le client ${row.client_name} recoit de nouveau les informations habituelles`);
+    }
+    return this.listClientDocumentProfiles();
+  }
+
   /** Proforma invoices: price offers, apart from the sales and the stock. */
   private ensureProformaTables() {
     const existed = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'proformas'").get();
@@ -813,6 +917,8 @@ export class LocalDatabase {
         client_phone TEXT,
         valid_until TEXT,
         note TEXT,
+        currency TEXT NOT NULL DEFAULT 'CDF',
+        exchange_rate REAL,
         created_at TEXT NOT NULL,
         user_id INTEGER,
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
@@ -829,6 +935,7 @@ export class LocalDatabase {
         pack_size INTEGER,
         quantity INTEGER NOT NULL,
         unit_price REAL NOT NULL,
+        client_code TEXT,
         FOREIGN KEY (proforma_id) REFERENCES proformas(id) ON DELETE CASCADE,
         FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE SET NULL,
         FOREIGN KEY (service_id) REFERENCES services(id) ON DELETE SET NULL
@@ -841,9 +948,24 @@ export class LocalDatabase {
         last_number INTEGER NOT NULL
       );
     `);
+    const itemColumns = this.db.prepare("PRAGMA table_info(proforma_items)").all() as Array<{ name: string }>;
+    const addedCode = !itemColumns.some((column) => column.name === "client_code");
+    if (addedCode) this.db.exec("ALTER TABLE proforma_items ADD COLUMN client_code TEXT");
+    const hasColumn = (table: string, column: string) =>
+      (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((entry) => entry.name === column);
+    const addedCurrency = !hasColumn("proformas", "currency");
+    if (addedCurrency) {
+      this.db.exec("ALTER TABLE proformas ADD COLUMN currency TEXT NOT NULL DEFAULT 'CDF'");
+      this.db.exec("ALTER TABLE proformas ADD COLUMN exchange_rate REAL");
+    }
+    const addedInvoiceCurrency = !hasColumn("sales", "invoice_currency");
+    if (addedInvoiceCurrency) {
+      this.db.exec("ALTER TABLE sales ADD COLUMN invoice_currency TEXT");
+      this.db.exec("ALTER TABLE sales ADD COLUMN invoice_rate REAL");
+    }
     // The previous version may already have synced past proformas made on another PC: read the cloud from the start once.
     const syncedBefore = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'row_sync_state'").get();
-    if (!existed && syncedBefore) this.db.prepare("UPDATE row_sync_state SET last_pulled_version = 0 WHERE id = 1").run();
+    if ((!existed || addedCode || addedCurrency || addedInvoiceCurrency) && syncedBefore) this.db.prepare("UPDATE row_sync_state SET last_pulled_version = 0 WHERE id = 1").run();
   }
 
   listProformas(): Proforma[] {
@@ -851,8 +973,14 @@ export class LocalDatabase {
     const itemsByProforma = new Map<number, ProformaItem[]>();
     (
       this.db
-        .prepare("SELECT id, proforma_id, product_id, service_id, item_name, unit, pack_label, pack_size, quantity, unit_price FROM proforma_items ORDER BY id ASC")
+        .prepare(`
+          SELECT pi.id, pi.proforma_id, pi.product_id, pi.service_id, pi.item_name, pi.unit, pi.pack_label, pi.pack_size, pi.quantity, pi.unit_price,
+                 pi.client_code AS product_code
+          FROM proforma_items pi
+          ORDER BY pi.id ASC
+        `)
         .all() as Array<{
+        product_code: string | null;
         id: number;
         proforma_id: number;
         product_id: number | null;
@@ -868,6 +996,7 @@ export class LocalDatabase {
       const item: ProformaItem = {
         id: row.id,
         productId: row.product_id,
+        productCode: row.product_code ?? "",
         serviceId: row.service_id,
         itemName: row.item_name,
         unit: row.unit,
@@ -884,7 +1013,7 @@ export class LocalDatabase {
     return (
       this.db
         .prepare(`
-          SELECT p.id, p.reference, p.client_name, p.client_phone, p.valid_until, p.note, p.created_at, u.full_name AS user_name
+          SELECT p.id, p.reference, p.client_name, p.client_phone, p.valid_until, p.note, p.created_at, p.currency, p.exchange_rate, u.full_name AS user_name
           FROM proformas p
           LEFT JOIN users u ON u.id = p.user_id
           ORDER BY datetime(p.created_at) DESC, p.id DESC
@@ -895,6 +1024,8 @@ export class LocalDatabase {
         client_name: string;
         client_phone: string | null;
         valid_until: string | null;
+        currency: string | null;
+        exchange_rate: number | null;
         note: string | null;
         created_at: string;
         user_name: string | null;
@@ -905,6 +1036,8 @@ export class LocalDatabase {
       clientName: row.client_name,
       clientPhone: row.client_phone ?? "",
       validUntil: row.valid_until,
+      currency: row.currency === "USD" ? "USD" : "CDF",
+      exchangeRate: row.exchange_rate === null ? null : Number(row.exchange_rate),
       note: row.note ?? "",
       createdAt: row.created_at,
       userName: row.user_name ?? "",
@@ -923,7 +1056,12 @@ export class LocalDatabase {
     const proforma = normalizeProformaDraft(
       draft,
       { products: this.listProducts(), services: this.listServices() },
-      { canSetPrices: canPriceAndDeleteProformas(actor.role), previousItems: existing?.items ?? [] }
+      {
+        canSetPrices: canPriceAndDeleteProformas(actor.role),
+        previousItems: existing?.items ?? [],
+        previousCurrency: existing?.currency,
+        previousRate: existing?.exchangeRate ?? null,
+      }
     );
     const userId = this.getActorUserId();
 
@@ -934,31 +1072,31 @@ export class LocalDatabase {
         proformaId = existing.id;
         reference = existing.reference;
         this.db
-          .prepare("UPDATE proformas SET client_name = ?, client_phone = ?, valid_until = ?, note = ? WHERE id = ?")
-          .run(proforma.clientName, proforma.clientPhone || null, proforma.validUntil, proforma.note || null, proformaId);
+          .prepare("UPDATE proformas SET client_name = ?, client_phone = ?, valid_until = ?, note = ?, currency = ?, exchange_rate = ? WHERE id = ?")
+          .run(proforma.clientName, proforma.clientPhone || null, proforma.validUntil, proforma.note || null, proforma.currency, proforma.exchangeRate, proformaId);
         this.db.prepare("DELETE FROM proforma_items WHERE proforma_id = ?").run(proformaId);
       } else {
         reference = this.generateProformaReference();
         proformaId = Number(
           this.db
-            .prepare("INSERT INTO proformas (reference, client_name, client_phone, valid_until, note, created_at, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)")
-            .run(reference, proforma.clientName, proforma.clientPhone || null, proforma.validUntil, proforma.note || null, new Date().toISOString(), userId)
+            .prepare("INSERT INTO proformas (reference, client_name, client_phone, valid_until, note, created_at, user_id, currency, exchange_rate) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .run(reference, proforma.clientName, proforma.clientPhone || null, proforma.validUntil, proforma.note || null, new Date().toISOString(), userId, proforma.currency, proforma.exchangeRate)
             .lastInsertRowid
         );
       }
       const insertItem = this.db.prepare(`
-        INSERT INTO proforma_items (proforma_id, product_id, service_id, item_name, unit, pack_label, pack_size, quantity, unit_price)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO proforma_items (proforma_id, product_id, service_id, item_name, unit, pack_label, pack_size, quantity, unit_price, client_code)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       proforma.items.forEach((item) =>
-        insertItem.run(proformaId, item.productId, item.serviceId, item.itemName, item.unit, item.packLabel, item.packSize, item.quantity, item.unitPrice)
+        insertItem.run(proformaId, item.productId, item.serviceId, item.itemName, item.unit, item.packLabel, item.packSize, item.quantity, item.unitPrice, item.productCode || null)
       );
       this.logAction(
         userId,
         existing ? "update" : "create",
         "proformas",
         proformaId,
-        `${existing ? "Modification" : "Creation"} de la proforma ${reference} pour ${proforma.clientName} : ${formatPrice(proformaTotal(proforma))}`
+        `${existing ? "Modification" : "Creation"} de la proforma ${reference} pour ${proforma.clientName} : ${formatMoney(proformaTotal(proforma), proforma.currency)}`
       );
     })();
 
@@ -980,7 +1118,7 @@ export class LocalDatabase {
           "delete",
           "proformas",
           entry.id,
-          `Suppression de la proforma ${entry.reference} (${entry.clientName}, ${formatPrice(proformaTotal(entry))})`
+          `Suppression de la proforma ${entry.reference} (${entry.clientName}, ${formatMoney(proformaTotal(entry), entry.currency)})`
         );
       });
     })();
@@ -2565,8 +2703,9 @@ export class LocalDatabase {
       purchaseOrders: this.db.prepare("SELECT id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, NULL as user_id FROM purchase_orders ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       purchaseOrderItems: this.db.prepare("SELECT id, order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note, quoted_price, quoted_lot_price, quoted_lot_size FROM purchase_order_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       purchaseOrderFiles: this.db.prepare("SELECT id, order_id, file_name, mime_type, size_bytes, storage_path, added_at, NULL as user_id FROM purchase_order_files ORDER BY id ASC").all() as Array<Record<string, unknown>>,
-      proformas: this.db.prepare("SELECT id, reference, client_name, client_phone, valid_until, note, created_at, NULL as user_id FROM proformas ORDER BY id ASC").all() as Array<Record<string, unknown>>,
-      proformaItems: this.db.prepare("SELECT id, proforma_id, product_id, service_id, item_name, unit, pack_label, pack_size, quantity, unit_price FROM proforma_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
+      clientDocumentProfiles: this.db.prepare("SELECT id, client_key, client_name, rccm, id_nat, impot, phone, updated_at FROM client_document_profiles ORDER BY id ASC").all() as Array<Record<string, unknown>>,
+      proformas: this.db.prepare("SELECT id, reference, client_name, client_phone, valid_until, note, created_at, currency, exchange_rate, NULL as user_id FROM proformas ORDER BY id ASC").all() as Array<Record<string, unknown>>,
+      proformaItems: this.db.prepare("SELECT id, proforma_id, product_id, service_id, item_name, unit, pack_label, pack_size, quantity, unit_price, client_code FROM proforma_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       saleItems: this.db.prepare("SELECT id, sale_id, product_id, quantity, unit_price, line_total, pack_label, pack_count, pack_size FROM sale_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       saleServiceItems: this.db.prepare("SELECT id, sale_id, service_id, quantity, unit_price, line_total FROM sale_service_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       cybercafeSales: this.db.prepare("SELECT id, tariff_id, quantity, unit_price, total_amount, sold_at, payment_method, note, user_id FROM cybercafe_sales ORDER BY id ASC").all() as Array<Record<string, unknown>>,
@@ -2603,6 +2742,7 @@ export class LocalDatabase {
 
     const replaceTransaction = this.db.transaction(() => {
       this.db.prepare("DELETE FROM proforma_items").run();
+      this.db.prepare("DELETE FROM client_document_profiles").run();
       this.db.prepare("DELETE FROM proformas").run();
       this.db.prepare("DELETE FROM purchase_order_files").run();
       this.db.prepare("DELETE FROM purchase_order_items").run();
@@ -2670,13 +2810,17 @@ export class LocalDatabase {
         INSERT INTO purchase_orders (id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, user_id)
         VALUES (@id, @reference, @supplier, @status, @note, @created_at, @sent_at, @received_at, @receipts_count, @quoted_at, @quote_note, @user_id)
       `);
+      const insertClientDocumentProfiles = this.db.prepare(`
+        INSERT INTO client_document_profiles (id, client_key, client_name, rccm, id_nat, impot, phone, updated_at)
+        VALUES (@id, @client_key, @client_name, @rccm, @id_nat, @impot, @phone, @updated_at)
+      `);
       const insertProformas = this.db.prepare(`
-        INSERT INTO proformas (id, reference, client_name, client_phone, valid_until, note, created_at, user_id)
-        VALUES (@id, @reference, @client_name, @client_phone, @valid_until, @note, @created_at, @user_id)
+        INSERT INTO proformas (id, reference, client_name, client_phone, valid_until, note, created_at, user_id, currency, exchange_rate)
+        VALUES (@id, @reference, @client_name, @client_phone, @valid_until, @note, @created_at, @user_id, COALESCE(@currency, 'CDF'), @exchange_rate)
       `);
       const insertProformaItems = this.db.prepare(`
-        INSERT INTO proforma_items (id, proforma_id, product_id, service_id, item_name, unit, pack_label, pack_size, quantity, unit_price)
-        VALUES (@id, @proforma_id, @product_id, @service_id, @item_name, @unit, @pack_label, @pack_size, @quantity, @unit_price)
+        INSERT INTO proforma_items (id, proforma_id, product_id, service_id, item_name, unit, pack_label, pack_size, quantity, unit_price, client_code)
+        VALUES (@id, @proforma_id, @product_id, @service_id, @item_name, @unit, @pack_label, @pack_size, @quantity, @unit_price, @client_code)
       `);
       const insertPurchaseOrderFiles = this.db.prepare(`
         INSERT INTO purchase_order_files (id, order_id, file_name, mime_type, size_bytes, storage_path, added_at, user_id)
@@ -2738,6 +2882,7 @@ export class LocalDatabase {
       (snapshot.stockMovements ?? []).forEach((row) => insertStockMovements.run(toSqliteParams(insertStockMovements, row)));
       (snapshot.purchaseOrders ?? []).forEach((row) => insertPurchaseOrders.run(toSqliteParams(insertPurchaseOrders, row)));
       (snapshot.purchaseOrderItems ?? []).forEach((row) => insertPurchaseOrderItems.run(toSqliteParams(insertPurchaseOrderItems, row)));
+      (snapshot.clientDocumentProfiles ?? []).forEach((row) => insertClientDocumentProfiles.run(toSqliteParams(insertClientDocumentProfiles, row)));
       (snapshot.proformas ?? []).forEach((row) => insertProformas.run(toSqliteParams(insertProformas, row)));
       (snapshot.proformaItems ?? []).forEach((row) => insertProformaItems.run(toSqliteParams(insertProformaItems, row)));
       (snapshot.purchaseOrderFiles ?? []).forEach((row) => insertPurchaseOrderFiles.run(toSqliteParams(insertPurchaseOrderFiles, row)));
@@ -3800,7 +3945,9 @@ export class LocalDatabase {
             SELECT COUNT(*) FROM sale_items si WHERE si.sale_id = s.id
           ) + (
             SELECT COUNT(*) FROM sale_service_items ssi WHERE ssi.sale_id = s.id
-          ) AS items_count,${SALE_CREDIT_COLUMNS_SQL}
+          ) AS items_count,${SALE_CREDIT_COLUMNS_SQL},
+          s.invoice_currency,
+          s.invoice_rate
         FROM sales s
         LEFT JOIN clients c ON c.id = s.client_id
         WHERE s.id = ?
@@ -3871,6 +4018,8 @@ export class LocalDatabase {
       paymentMethod: sale.payment_method,
       items: detailItems,
       ...this.mapSaleCredit(sale),
+      invoiceCurrency: (sale as { invoice_currency?: string | null }).invoice_currency === "USD" ? "USD" : "CDF",
+      invoiceRate: Number((sale as { invoice_rate?: number | null }).invoice_rate) > 0 ? Number((sale as { invoice_rate?: number | null }).invoice_rate) : null,
       payments: this.listDebtPayments(sale.id).reverse(),
     };
   }
@@ -4260,6 +4409,7 @@ export class LocalDatabase {
       purchase_orders: "Bon de commande",
       document_marks: "Signature et cachet",
       proformas: "Proforma",
+      client_document_profiles: "Informations par client",
     };
 
     const label = labelMap[targetTable] ?? targetTable;

@@ -300,6 +300,9 @@ export type SaleDetail = {
   soldOn: string;
   /** Repayments received after the sale, oldest first. */
   payments: DebtPayment[];
+  /** A4 invoice printed in dollars with this rate (francs for 1 $). The sale itself stays in francs. */
+  invoiceCurrency?: DocumentCurrency | null;
+  invoiceRate?: number | null;
 };
 
 export type DebtPayment = {
@@ -575,12 +578,15 @@ export type SyncSnapshot = {
   /** Missing in backups made before proformas existed. */
   proformas?: Array<Record<string, unknown>>;
   proformaItems?: Array<Record<string, unknown>>;
+  clientDocumentProfiles?: Array<Record<string, unknown>>;
 };
 
 /** Price offer for a client: never linked to the sales or the stock. */
 export type ProformaItem = {
   id: number;
   productId: number | null;
+  /** Product code given by the client (e.g. ADAPCOMS2 for MSF-H), typed by hand. "" = none. */
+  productCode: string;
   serviceId: number | null;
   itemName: string;
   unit: string;
@@ -596,6 +602,9 @@ export type ProformaItem = {
 export type Proforma = {
   id: number;
   reference: string;
+  /** Currency of the prices; in dollars, exchangeRate = francs for 1 $. */
+  currency: DocumentCurrency;
+  exchangeRate: number | null;
   clientName: string;
   clientPhone: string;
   /** Last day (YYYY-MM-DD) the prices are valid. */
@@ -608,6 +617,8 @@ export type Proforma = {
 
 export type ProformaDraft = {
   id?: number;
+  currency?: DocumentCurrency;
+  exchangeRate?: number | null;
   clientName: string;
   clientPhone: string;
   validUntil: string;
@@ -615,6 +626,8 @@ export type ProformaDraft = {
   items: Array<{
     productId: number | null;
     serviceId: number | null;
+    /** Client's own product code, typed by hand. */
+    productCode?: string;
     itemName: string;
     unit: string;
     saleUnit: "unit" | "pack";
@@ -624,6 +637,24 @@ export type ProformaDraft = {
   }>;
 };
 
+/** Currency printed on a document. The books always stay in francs (CDF). */
+export type DocumentCurrency = "CDF" | "USD";
+
+export type CompanyInfoKey = "rccm" | "idNat" | "impot" | "phone";
+
+/** Numbers printed under the company name. An empty string = not printed. */
+export type CompanyInfo = Record<CompanyInfoKey, string>;
+
+/** A client who does not get the usual numbers. null = usual value, "" = hidden, other text = replaced. */
+export type ClientDocumentProfile = {
+  id: number;
+  clientName: string;
+  /** Name in lower case: the client is recognised by name on sales and proformas. */
+  clientKey: string;
+} & Record<CompanyInfoKey, string | null>;
+
+export type ClientDocumentProfileDraft = { id?: number; clientName: string } & Record<CompanyInfoKey, string | null>;
+
 export type DocumentMarkKind = "signature" | "cachet";
 
 /** PNG images (data addresses) printed on the documents. The signature is only given to the super admin. */
@@ -631,6 +662,10 @@ export type DocumentMarks = Record<DocumentMarkKind, string | null>;
 
 export type DesktopApi = {
   listProformas: () => Promise<Proforma[]>;
+  setSaleInvoiceCurrency: (saleId: number, currency: DocumentCurrency, rate: number | null) => Promise<SaleDetail | null>;
+  listClientDocumentProfiles: () => Promise<ClientDocumentProfile[]>;
+  saveClientDocumentProfile: (draft: ClientDocumentProfileDraft) => Promise<ClientDocumentProfile[]>;
+  deleteClientDocumentProfile: (id: number) => Promise<ClientDocumentProfile[]>;
   saveProforma: (draft: ProformaDraft) => Promise<Proforma[]>;
   deleteProformas: (ids: number[]) => Promise<Proforma[]>;
   getDocumentMarks: () => Promise<DocumentMarks>;

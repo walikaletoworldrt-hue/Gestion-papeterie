@@ -34,6 +34,12 @@ export const ROW_SYNC_SCHEMA: RowSyncTableSchema[] = [
   { table: "inventory_cycles", columns: ["label", "started_at"], references: { user_id: "users" }, naturalKeys: ["label"] },
   { table: "clients", columns: ["name", "phone", "address", "email", "created_at"], references: {} },
   {
+    table: "client_document_profiles",
+    columns: ["client_key", "client_name", "rccm", "id_nat", "impot", "phone", "updated_at"],
+    references: {},
+    naturalKeys: ["client_key"],
+  },
+  {
     table: "products",
     columns: ["code", "name", "category", "purchase_price", "selling_price", "unit", "alert_threshold", "supplier", "created_at", "updated_at", "pack_label", "pack_size", "pack_price"],
     references: {},
@@ -71,7 +77,7 @@ export const ROW_SYNC_SCHEMA: RowSyncTableSchema[] = [
   },
   {
     table: "sales",
-    columns: ["reference", "sold_at", "total_amount", "payment_method", "amount_paid", "due_date"],
+    columns: ["reference", "sold_at", "total_amount", "payment_method", "amount_paid", "due_date", "invoice_currency", "invoice_rate"],
     references: { client_id: "clients", cycle_id: "inventory_cycles", user_id: "users" },
     naturalKeys: ["reference"],
   },
@@ -109,13 +115,13 @@ export const ROW_SYNC_SCHEMA: RowSyncTableSchema[] = [
   },
   {
     table: "proformas",
-    columns: ["reference", "client_name", "client_phone", "valid_until", "note", "created_at"],
+    columns: ["reference", "client_name", "client_phone", "valid_until", "note", "created_at", "currency", "exchange_rate"],
     references: { user_id: "users" },
     naturalKeys: ["reference"],
   },
   {
     table: "proforma_items",
-    columns: ["item_name", "unit", "pack_label", "pack_size", "quantity", "unit_price"],
+    columns: ["item_name", "unit", "pack_label", "pack_size", "quantity", "unit_price", "client_code"],
     references: { proforma_id: "proformas", product_id: "products", service_id: "services" },
   },
   {

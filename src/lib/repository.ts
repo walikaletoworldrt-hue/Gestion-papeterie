@@ -16,6 +16,7 @@ import {
   proformaReferencePrefix,
   proformaTotal,
 } from "./proformas";
+import { formatMoney, invoiceMoney, isDocumentCurrency, normalizeRate, rateText } from "./currency";
 import { downloadOrderFile, removeOrderFiles, transferOrderFiles, uploadOrderFile } from "./order-files";
 import { runRowSync } from "./row-sync-engine";
 import {
@@ -37,7 +38,15 @@ import {
   paymentMethodLabel,
 } from "./credit";
 import { mergeSaleLines, normalizePackSettings, resolveSaleLine, saleLineDisplay, summarizeSaleLines, unitsRequestedByProduct } from "./packaging";
-import { COMPANY_ID_NAT, COMPANY_LEGAL_LINE, COMPANY_NAME, COMPANY_RCCM } from "./company";
+import {
+  clientKey,
+  companyInfoFor,
+  companyInfoHtml,
+  companyLegalLine,
+  COMPANY_NAME,
+  DEFAULT_COMPANY_INFO,
+  normalizeClientDocumentProfile,
+} from "./company";
 import { displayAuditPlatform, isOfflineAuditPlatform } from "./audit-source";
 import {
   assertOrderAcceptsQuote,
@@ -63,6 +72,10 @@ import {
 import type {
   DebtPayment,
   DebtPaymentDraft,
+  ClientDocumentProfile,
+  ClientDocumentProfileDraft,
+  CompanyInfo,
+  DocumentCurrency,
   DocumentMarkKind,
   DocumentMarks,
   Proforma,
@@ -480,6 +493,8 @@ type SupabaseExpenseRow = {
 type SupabaseSaleRow = {
   id: number;
   reference: string;
+  invoice_currency?: string | null;
+  invoice_rate?: number | null;
   sold_at: string;
   total_amount: number;
   payment_method: string;
@@ -500,7 +515,7 @@ type SupabaseDebtPaymentRow = {
   sale?: { reference: string; client?: { name: string | null } | Array<{ name: string | null }> | null } | Array<{ reference: string; client?: { name: string | null } | Array<{ name: string | null }> | null }> | null;
 };
 
-const SUPABASE_SALE_COLUMNS = "id, reference, sold_at, total_amount, payment_method, client_id, amount_paid, due_date, client:clients(name, phone)";
+const SUPABASE_SALE_COLUMNS = "id, reference, sold_at, total_amount, payment_method, client_id, amount_paid, due_date, client:clients(name, phone), invoice_currency, invoice_rate";
 
 /** Credit part of a cloud sale: paid so far, still owed, status. */
 function mapSupabaseSaleCredit(row: SupabaseSaleRow, repaid: number) {
@@ -660,6 +675,8 @@ async function listSupabasePurchaseOrders(): Promise<PurchaseOrder[]> {
 type SupabaseProformaRow = {
   id: number;
   reference: string;
+  currency: string | null;
+  exchange_rate: number | null;
   client_name: string;
   client_phone: string | null;
   valid_until: string | null;
@@ -676,6 +693,7 @@ type SupabaseProformaRow = {
     pack_size: number | null;
     quantity: number;
     unit_price: number;
+    client_code: string | null;
   }> | null;
 };
 
@@ -683,8 +701,8 @@ async function listSupabaseProformas(): Promise<Proforma[]> {
   const result = await getSupabaseClient()
     .from("proformas")
     .select(
-      "id, reference, client_name, client_phone, valid_until, note, created_at, user:users(full_name), " +
-        "items:proforma_items(id, product_id, service_id, item_name, unit, pack_label, pack_size, quantity, unit_price)"
+      "id, reference, client_name, client_phone, valid_until, note, created_at, currency, exchange_rate, user:users(full_name), " +
+        "items:proforma_items(id, product_id, service_id, item_name, unit, pack_label, pack_size, quantity, unit_price, client_code)"
     )
     .order("created_at", { ascending: false })
     .order("id", { ascending: false });
@@ -697,6 +715,8 @@ async function listSupabaseProformas(): Promise<Proforma[]> {
     clientName: row.client_name,
     clientPhone: row.client_phone ?? "",
     validUntil: row.valid_until,
+    currency: row.currency === "USD" ? "USD" : "CDF",
+    exchangeRate: row.exchange_rate === null ? null : Number(row.exchange_rate),
     note: row.note ?? "",
     createdAt: row.created_at,
     userName: relationFirst(row.user)?.full_name ?? "",
@@ -705,6 +725,7 @@ async function listSupabaseProformas(): Promise<Proforma[]> {
       .map((item) => ({
         id: item.id,
         productId: item.product_id,
+        productCode: item.client_code ?? "",
         serviceId: item.service_id,
         itemName: item.item_name,
         unit: item.unit,
@@ -1228,13 +1249,16 @@ function getBrowserBrandLogoSrc() {
   return logo?.src ?? "";
 }
 
-function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "receipt", marks: DocumentMarks) {
+function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "receipt", marks: DocumentMarks, info: CompanyInfo) {
+  // A4 invoice in dollars when chosen for this sale; the ticket stays in francs.
+  const money = invoiceMoney(format === "invoice" ? sale : {});
+  const amount = (value: number) => money.format(value, formatCurrency);
   const logoSrc = getBrowserBrandLogoSrc();
   const creditLinesHtml = creditDocumentLines(sale)
     .map(
       (line) =>
         `<div class="credit-line${line.strong ? " credit-due" : ""}"><span>${escapeHtml(line.label)}</span><strong>${
-          line.amount !== undefined ? formatCurrency(line.amount) : escapeHtml(line.text ?? "")
+          line.amount !== undefined ? amount(line.amount) : escapeHtml(line.text ?? "")
         }</strong></div>`
     )
     .join("");
@@ -1249,8 +1273,8 @@ function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "rec
             ${category}
           </td>
           <td>${escapeHtml(saleLineDisplay(item).quantity)}</td>
-          <td>${formatCurrency(saleLineDisplay(item).unitPrice)}</td>
-          <td>${formatCurrency(item.lineTotal)}</td>
+          <td>${amount(saleLineDisplay(item).unitPrice)}</td>
+          <td>${amount(item.lineTotal)}</td>
         </tr>
       `;
     })
@@ -1279,8 +1303,7 @@ function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "rec
             ${logoSrc ? `<img class="receipt-logo" src="${logoSrc}" alt="${COMPANY_NAME}" />` : ""}
             <h1>${COMPANY_NAME}</h1>
             <p>Gestion des stocks</p>
-            <p>RCCM : ${COMPANY_RCCM}</p>
-            <p>Id. Nat : ${COMPANY_ID_NAT}</p>
+            ${companyInfoHtml(info, { style: "plain", fields: ["rccm", "idNat"] })}
           </div>
           <div class="receipt-block">
             <div><span>Ticket</span><strong>${escapeHtml(sale.reference)}</strong></div>
@@ -1305,7 +1328,7 @@ function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "rec
                 <p class="invoice-kicker">Facture client</p>
                 <h1>${COMPANY_NAME}</h1>
                 <p>Gestion des stocks et ventes</p>
-                <p>${COMPANY_LEGAL_LINE}</p>
+                ${companyLegalLine(info) ? `<p>${companyLegalLine(info)}</p>` : ""}
               </div>
             </div>
             <div class="invoice-title">
@@ -1317,7 +1340,7 @@ function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "rec
           <div class="invoice-meta">
             <div><span>Client</span><strong>${escapeHtml(sale.clientName)}</strong></div>
             <div><span>Paiement</span><strong>${escapeHtml(paymentMethodLabel(sale.paymentMethod))}</strong></div>
-            <div><span>Contact</span><strong>+243 812681339</strong></div>
+            ${info.phone ? `<div><span>Contact</span><strong>${escapeHtml(info.phone)}</strong></div>` : ""}
             <div><span>Adresse</span><strong>Q. Camp TP, avenue Kuya, vers Mubi</strong></div>
           </div>
           <table>
@@ -1333,15 +1356,16 @@ function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "rec
           </table>
           <div class="invoice-total">
             <span>Total a payer</span>
-            <strong>${formatCurrency(sale.amount)}</strong>
+            <strong>${amount(sale.amount)}</strong>
           </div>
           ${creditLinesHtml}
+          ${money.rate ? `<p class="rate-note">Montants en dollars americains - ${rateText(money.rate)}</p>` : ""}
           <div class="invoice-signature">
             ${documentMarksHtml(marks)}
             <p>Pour ${COMPANY_NAME}</p>
           </div>
           <div class="invoice-footer">
-            <p>${COMPANY_LEGAL_LINE}</p>
+            ${companyLegalLine(info) ? `<p>${companyLegalLine(info)}</p>` : ""}
             <p>E-mail : walikaletoworld.rt@gmail.com</p>
           </div>
         </div>
@@ -1485,6 +1509,7 @@ function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "rec
             font-size: 17px;
             font-weight: 700;
           }
+          .rate-note { margin: 8px 0 0; text-align: right; color: #4e647f; font-size: 12px; }
           .invoice-signature { width: 72mm; margin: 14px 0 0 auto; text-align: center; break-inside: avoid; }
           .invoice-signature p { margin: 0; padding-top: 5px; border-top: 1px solid #8aa4c4; color: #4e647f; font-size: 12px; }
           ${DOCUMENT_MARKS_CSS}
@@ -1581,7 +1606,12 @@ function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "rec
   `;
 }
 
-function printBrowserSaleDocument(sale: SaleDetail, format: "invoice" | "receipt", marks: DocumentMarks = NO_DOCUMENT_MARKS) {
+function printBrowserSaleDocument(
+  sale: SaleDetail,
+  format: "invoice" | "receipt",
+  marks: DocumentMarks = NO_DOCUMENT_MARKS,
+  info: CompanyInfo = DEFAULT_COMPANY_INFO
+) {
   if (typeof window === "undefined") {
     return false;
   }
@@ -1592,7 +1622,7 @@ function printBrowserSaleDocument(sale: SaleDetail, format: "invoice" | "receipt
   }
 
   popup.document.open();
-  popup.document.write(buildBrowserSaleDocumentHtml(sale, format, marks));
+  popup.document.write(buildBrowserSaleDocumentHtml(sale, format, marks, info));
   popup.document.close();
   return true;
 }
@@ -1827,7 +1857,7 @@ const syncBucketDefinitions: Record<string, { label: string; tables: string[] }>
   products: { label: "Produits", tables: ["products"] },
   services: { label: "Services", tables: ["services"] },
   cybercafe: { label: "Cybercafe", tables: ["cybercafe_tariffs", "cybercafe_sales", "mikhmon_sales"] },
-  clients: { label: "Clients", tables: ["clients"] },
+  clients: { label: "Clients", tables: ["clients", "client_document_profiles"] },
   expenses: { label: "Depenses", tables: ["expenses"] },
   initial_stocks: { label: "Stock initial", tables: ["initial_stocks"] },
   replenishments: { label: "Reapprovisionnements", tables: ["replenishments"] },
@@ -3557,6 +3587,8 @@ export const repository = {
         date: formatFrenchDate(sale.sold_at),
         amount: Number(sale.total_amount),
         paymentMethod: sale.payment_method,
+        invoiceCurrency: sale.invoice_currency === "USD" ? "USD" : "CDF",
+        invoiceRate: Number(sale.invoice_rate) > 0 ? Number(sale.invoice_rate) : null,
         ...mapSupabaseSaleCredit(sale, payments.reduce((sum, payment) => sum + payment.amount, 0)),
         payments: payments.reverse(),
         items: [
@@ -3589,6 +3621,136 @@ export const repository = {
     return detail ? { ...withCashSaleDefaults({ ...detail, itemsCount: detail.items.length }), payments: detail.payments ?? [] } : null;
   },
 
+  async listClientDocumentProfiles(): Promise<ClientDocumentProfile[]> {
+    if (window.desktopApi) {
+      return window.desktopApi.listClientDocumentProfiles();
+    }
+    if (!isSupabaseEnabled()) {
+      return [];
+    }
+    const result = await getSupabaseClient()
+      .from("client_document_profiles")
+      .select("id, client_key, client_name, rccm, id_nat, impot, phone")
+      .order("client_name", { ascending: true });
+    if (result.error && /does not exist|schema cache|could not find/i.test(result.error.message)) {
+      throw new Error("Supabase n'est pas a jour : executez database/supabase-infos-client-migration.sql dans Supabase > SQL Editor.");
+    }
+    return (
+      ensureData(result.data, result.error) as Array<{
+        id: number;
+        client_key: string;
+        client_name: string;
+        rccm: string | null;
+        id_nat: string | null;
+        impot: string | null;
+        phone: string | null;
+      }>
+    ).map((row) => ({
+      id: row.id,
+      clientKey: row.client_key,
+      clientName: row.client_name,
+      rccm: row.rccm,
+      idNat: row.id_nat,
+      impot: row.impot,
+      phone: row.phone,
+    }));
+  },
+
+  /** Numbers printed on this client's documents. If the list cannot be read, the usual ones. */
+  async companyInfoForClient(clientName: string): Promise<CompanyInfo> {
+    try {
+      return companyInfoFor(clientName, await this.listClientDocumentProfiles());
+    } catch {
+      return { ...DEFAULT_COMPANY_INFO };
+    }
+  },
+
+  async saveClientDocumentProfile(draft: ClientDocumentProfileDraft): Promise<ClientDocumentProfile[]> {
+    if (window.desktopApi) {
+      return window.desktopApi.saveClientDocumentProfile(draft);
+    }
+    if (!isSupabaseEnabled()) {
+      throw new Error("Cette option n'est pas disponible en mode demonstration.");
+    }
+    await ensureSuperAdminAccess("Seul le super administrateur peut changer les informations imprimees pour un client.");
+    const profile = normalizeClientDocumentProfile(draft);
+    const client = getSupabaseClient();
+    const same = (await this.listClientDocumentProfiles()).find((entry) => entry.clientKey === clientKey(profile.clientName));
+    if (same && draft.id && same.id !== draft.id) {
+      throw new Error(`${profile.clientName} a deja ses informations dans la liste : modifiez-les la.`);
+    }
+    const payload = {
+      client_key: profile.clientKey,
+      client_name: profile.clientName,
+      rccm: profile.rccm,
+      id_nat: profile.idNat,
+      impot: profile.impot,
+      phone: profile.phone,
+      updated_at: new Date().toISOString(),
+    };
+    const targetId = draft.id ?? same?.id;
+    const result = targetId
+      ? await client.from("client_document_profiles").update(payload).eq("id", targetId)
+      : await client.from("client_document_profiles").insert(payload);
+    ensureData(result.data ?? [], result.error);
+    await insertSupabaseAuditLog(client, {
+      action: "update",
+      target_table: "client_document_profiles",
+      target_id: targetId ?? null,
+      details: `Informations imprimees pour le client ${profile.clientName} modifiees`,
+    });
+    return this.listClientDocumentProfiles();
+  },
+
+  async deleteClientDocumentProfile(id: number): Promise<ClientDocumentProfile[]> {
+    if (window.desktopApi) {
+      return window.desktopApi.deleteClientDocumentProfile(id);
+    }
+    if (!isSupabaseEnabled()) {
+      throw new Error("Cette option n'est pas disponible en mode demonstration.");
+    }
+    await ensureSuperAdminAccess("Seul le super administrateur peut changer les informations imprimees pour un client.");
+    const client = getSupabaseClient();
+    const profile = (await this.listClientDocumentProfiles()).find((entry) => entry.id === id);
+    const result = await client.from("client_document_profiles").delete().eq("id", id);
+    ensureData(result.data ?? [], result.error);
+    await insertSupabaseAuditLog(client, {
+      action: "delete",
+      target_table: "client_document_profiles",
+      target_id: id,
+      details: `Le client ${profile?.clientName ?? ""} recoit de nouveau les informations habituelles`,
+    });
+    return this.listClientDocumentProfiles();
+  },
+
+  /** Currency of the A4 invoice of a sale. The sale, the cash and the reports stay in francs. */
+  async setSaleInvoiceCurrency(saleId: number, currency: DocumentCurrency, rate: number | null): Promise<SaleDetail | null> {
+    if (window.desktopApi) {
+      return window.desktopApi.setSaleInvoiceCurrency(saleId, currency, rate);
+    }
+    if (!isSupabaseEnabled()) {
+      throw new Error("Cette option n'est pas disponible en mode demonstration.");
+    }
+    if (!isDocumentCurrency(currency)) {
+      throw new Error("Monnaie inconnue.");
+    }
+    const value = currency === "USD" ? normalizeRate(rate) : null;
+    const client = getSupabaseClient();
+    const detail = await this.getSaleDetail(saleId);
+    if (!detail) {
+      throw new Error("Vente introuvable. Elle a peut-etre ete supprimee sur un autre poste.");
+    }
+    const result = await client.from("sales").update({ invoice_currency: currency, invoice_rate: value }).eq("id", saleId);
+    ensureData(result.data ?? [], result.error);
+    await insertSupabaseAuditLog(client, {
+      action: "update",
+      target_table: "sales",
+      target_id: saleId,
+      details: value ? `Facture ${detail.reference} imprimee en dollars (${rateText(value)})` : `Facture ${detail.reference} imprimee en francs`,
+    });
+    return this.getSaleDetail(saleId);
+  },
+
   async listProformas(): Promise<Proforma[]> {
     if (window.desktopApi) {
       return window.desktopApi.listProformas();
@@ -3618,13 +3780,20 @@ export const repository = {
     const proforma = normalizeProformaDraft(
       draft,
       { products, services },
-      { canSetPrices: canPriceAndDeleteProformas(profile.role), previousItems: existing?.items ?? [] }
+      {
+        canSetPrices: canPriceAndDeleteProformas(profile.role),
+        previousItems: existing?.items ?? [],
+        previousCurrency: existing?.currency,
+        previousRate: existing?.exchangeRate ?? null,
+      }
     );
     const header = {
       client_name: proforma.clientName,
       client_phone: proforma.clientPhone || null,
       valid_until: proforma.validUntil,
       note: proforma.note || null,
+      currency: proforma.currency,
+      exchange_rate: proforma.exchangeRate,
     };
 
     let proformaId: number;
@@ -3654,6 +3823,7 @@ export const repository = {
         pack_size: item.packSize,
         quantity: item.quantity,
         unit_price: item.unitPrice,
+        client_code: item.productCode || null,
       }))
     );
     if (itemsResult.error && !existing) {
@@ -3669,7 +3839,7 @@ export const repository = {
       action: existing ? "update" : "create",
       target_table: "proformas",
       target_id: proformaId,
-      details: `${existing ? "Modification" : "Creation"} de la proforma ${reference} pour ${proforma.clientName} : ${formatPrice(proformaTotal(proforma))}`,
+      details: `${existing ? "Modification" : "Creation"} de la proforma ${reference} pour ${proforma.clientName} : ${formatMoney(proformaTotal(proforma), proforma.currency)}`,
     });
     return listSupabaseProformas();
   },
@@ -3694,7 +3864,7 @@ export const repository = {
         action: "delete",
         target_table: "proformas",
         target_id: entry.id,
-        details: `Suppression de la proforma ${entry.reference} (${entry.clientName}, ${formatPrice(proformaTotal(entry))})`,
+        details: `Suppression de la proforma ${entry.reference} (${entry.clientName}, ${formatMoney(proformaTotal(entry), entry.currency)})`,
       });
     }
     return listSupabaseProformas();
@@ -3754,7 +3924,12 @@ export const repository = {
     }
 
     const marks = await this.getDocumentMarks();
-    return printBrowserSaleDocument(detail, "invoice", { ...marks, signature: signed ? marks.signature : null });
+    return printBrowserSaleDocument(
+      detail,
+      "invoice",
+      { ...marks, signature: signed ? marks.signature : null },
+      await this.companyInfoForClient(detail.clientName)
+    );
   },
 
   async exportSalePdf(saleId: number, signed = false): Promise<string | null> {
@@ -3768,7 +3943,12 @@ export const repository = {
     }
 
     const marks = await this.getDocumentMarks();
-    printBrowserSaleDocument(detail, "invoice", { ...marks, signature: signed ? marks.signature : null });
+    printBrowserSaleDocument(
+      detail,
+      "invoice",
+      { ...marks, signature: signed ? marks.signature : null },
+      await this.companyInfoForClient(detail.clientName)
+    );
     return "La facture s'ouvre dans une fenetre dediee. Utilisez ensuite le dialogue d'impression du navigateur pour enregistrer en PDF.";
   },
 
@@ -3782,7 +3962,7 @@ export const repository = {
       return false;
     }
 
-    return printBrowserSaleDocument(detail, "receipt");
+    return printBrowserSaleDocument(detail, "receipt", NO_DOCUMENT_MARKS, await this.companyInfoForClient(detail.clientName));
   },
 
   async exportSaleReceiptPdf(saleId: number): Promise<string | null> {
@@ -3795,7 +3975,7 @@ export const repository = {
       return null;
     }
 
-    printBrowserSaleDocument(detail, "receipt");
+    printBrowserSaleDocument(detail, "receipt", NO_DOCUMENT_MARKS, await this.companyInfoForClient(detail.clientName));
     return "Le ticket s'ouvre dans une fenetre dediee. Utilisez ensuite le dialogue d'impression du navigateur pour enregistrer en PDF.";
   },
 

@@ -14,6 +14,9 @@ import type {
   CloudDesktopSessionDraft,
   DashboardMetrics,
   DocumentMarkKind,
+  ClientDocumentProfile,
+  ClientDocumentProfileDraft,
+  DocumentCurrency,
   Proforma,
   ProformaDraft,
   DocumentMarks,
@@ -88,6 +91,11 @@ contextBridge.exposeInMainWorld("desktopApi", {
   finishPurchaseOrderFileTransfer: (storagePath: string, action: PurchaseOrderFileTransfer["action"]): Promise<void> =>
     ipcRenderer.invoke("orders:file-transfer-done", storagePath, action),
   listProformas: (): Promise<Proforma[]> => ipcRenderer.invoke("proformas:list"),
+  setSaleInvoiceCurrency: (saleId: number, currency: DocumentCurrency, rate: number | null): Promise<SaleDetail | null> =>
+    ipcRenderer.invoke("sales:invoice-currency", saleId, currency, rate),
+  listClientDocumentProfiles: (): Promise<ClientDocumentProfile[]> => ipcRenderer.invoke("client-docs:list"),
+  saveClientDocumentProfile: (draft: ClientDocumentProfileDraft): Promise<ClientDocumentProfile[]> => ipcRenderer.invoke("client-docs:save", draft),
+  deleteClientDocumentProfile: (id: number): Promise<ClientDocumentProfile[]> => ipcRenderer.invoke("client-docs:delete", id),
   saveProforma: (draft: ProformaDraft): Promise<Proforma[]> => ipcRenderer.invoke("proformas:save", draft),
   deleteProformas: (ids: number[]): Promise<Proforma[]> => ipcRenderer.invoke("proformas:delete", ids),
   getDocumentMarks: (): Promise<DocumentMarks> => ipcRenderer.invoke("marks:get"),
