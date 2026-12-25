@@ -1,6 +1,8 @@
 import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
 import { EmptyState, Modal } from "./components/ui";
 import { ClientDocumentsPanel } from "./components/ClientDocumentsPanel";
+import { DashboardTab } from "./components/DashboardTab";
+import { Icon } from "./components/icons";
 import { DocumentMarksPanel } from "./components/DocumentMarksPanel";
 import { PurchaseOrdersTab } from "./components/PurchaseOrdersTab";
 import { ProformasTab } from "./components/ProformasTab";
@@ -54,14 +56,14 @@ const tabs: { id: TabId; label: string }[] = [
   { id: "dashboard", label: "Tableau de bord" },
   { id: "products", label: "Produits" },
   { id: "services", label: "Services" },
-  { id: "expenses", label: "Depenses" },
+  { id: "expenses", label: "Dépenses" },
   { id: "initial-stock", label: "Stock initial" },
-  { id: "replenishments", label: "Reapprovisionnement" },
+  { id: "replenishments", label: "Réapprovisionnement" },
   { id: "orders", label: "Commandes" },
   { id: "sales", label: "Ventes" },
   { id: "proformas", label: "Proformas" },
   { id: "debts", label: "Dettes" },
-  { id: "cybercafe", label: "Cybercafe" },
+  { id: "cybercafe", label: "Cybercafé" },
   { id: "current-stock", label: "Stock actuel" },
   { id: "utilisateurs", label: "Utilisateurs" },
   { id: "history", label: "Historique" },
@@ -231,21 +233,6 @@ type ReplenishmentDraft = {
   lotNumber: string;
 };
 
-type SalesTrendPreset = "7d" | "30d" | "90d" | "month" | "year" | "custom";
-type SalesTrendGrouping = "day" | "week" | "month" | "year";
-type SalesTrendPoint = {
-  key: string;
-  label: string;
-  amount: number;
-  count: number;
-  start: Date;
-};
-type MonthlyComparisonPoint = {
-  key: string;
-  label: string;
-  salesAmount: number;
-  expensesAmount: number;
-};
 type SalesPeriodPreset = "all" | "today" | "7d" | "30d" | "90d" | "month" | "year" | "custom";
 type ExpenseReportPeriodPreset = "today" | "30d" | "month" | "year" | "all" | "custom";
 type HistoryVisibilityPreset = "3m" | "6m" | "12m" | "all";
@@ -757,13 +744,6 @@ function addDays(date: Date, days: number) {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate() + days);
 }
 
-function startOfWeek(date: Date) {
-  const normalized = startOfDay(date);
-  const day = normalized.getDay();
-  const diff = day === 0 ? -6 : 1 - day;
-  return addDays(normalized, diff);
-}
-
 function startOfMonth(date: Date) {
   return new Date(date.getFullYear(), date.getMonth(), 1);
 }
@@ -838,22 +818,6 @@ function formatDateOnly(value: string) {
   return parsed
     ? parsed.toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit", year: "numeric" })
     : value;
-}
-
-function getTrendLabel(date: Date, grouping: SalesTrendGrouping) {
-  if (grouping === "day") {
-    return date.toLocaleDateString("fr-FR", { day: "2-digit", month: "short" });
-  }
-
-  if (grouping === "week") {
-    return `Sem. ${date.toLocaleDateString("fr-FR", { day: "2-digit", month: "short" })}`;
-  }
-
-  if (grouping === "month") {
-    return date.toLocaleDateString("fr-FR", { month: "short", year: "numeric" });
-  }
-
-  return String(date.getFullYear());
 }
 
 function extractHistorySubject(details: string) {
@@ -1137,16 +1101,9 @@ export default function App() {
   const [productSortDirection, setProductSortDirection] = useState<"asc" | "desc">("asc");
   const [globalSearch, setGlobalSearch] = useState("");
   const [saleSearch, setSaleSearch] = useState("");
-  const [dashboardSalesPreset, setDashboardSalesPreset] = useState<SalesPeriodPreset>("month");
-  const [dashboardSalesStart, setDashboardSalesStart] = useState(() => toInputDateValue(startOfMonth(new Date())));
-  const [dashboardSalesEnd, setDashboardSalesEnd] = useState(() => toInputDateValue(new Date()));
   const [salesPeriodPreset, setSalesPeriodPreset] = useState<SalesPeriodPreset>("all");
   const [salesPeriodStart, setSalesPeriodStart] = useState(() => toInputDateValue(addDays(new Date(), -29)));
   const [salesPeriodEnd, setSalesPeriodEnd] = useState(() => toInputDateValue(new Date()));
-  const [salesTrendPreset, setSalesTrendPreset] = useState<SalesTrendPreset>("30d");
-  const [salesTrendGrouping, setSalesTrendGrouping] = useState<SalesTrendGrouping>("day");
-  const [salesTrendStart, setSalesTrendStart] = useState(() => toInputDateValue(addDays(new Date(), -29)));
-  const [salesTrendEnd, setSalesTrendEnd] = useState(() => toInputDateValue(new Date()));
   const [stockSearch, setStockSearch] = useState("");
   const [stockCategoryFilter, setStockCategoryFilter] = useState("Tous");
   const [stockStatusFilter, setStockStatusFilter] = useState("Tous");
@@ -3099,182 +3056,6 @@ export default function App() {
   const salesPeriodUnpaid = roundMoney(filteredSales.reduce((sum, sale) => sum + sale.balanceDue, 0));
   const salesPeriodNetAmount = salesPeriodCollected - salesPeriodExpensesTotal;
 
-  const salesTrendToday = startOfDay(new Date());
-  let salesTrendRangeStart = addDays(salesTrendToday, -29);
-  let salesTrendRangeEnd = endOfDay(salesTrendToday);
-
-  if (salesTrendPreset === "7d") {
-    salesTrendRangeStart = addDays(salesTrendToday, -6);
-  } else if (salesTrendPreset === "30d") {
-    salesTrendRangeStart = addDays(salesTrendToday, -29);
-  } else if (salesTrendPreset === "90d") {
-    salesTrendRangeStart = addDays(salesTrendToday, -89);
-  } else if (salesTrendPreset === "month") {
-    salesTrendRangeStart = startOfMonth(salesTrendToday);
-  } else if (salesTrendPreset === "year") {
-    salesTrendRangeStart = startOfYear(salesTrendToday);
-  } else {
-    const customStart = parseSaleDate(salesTrendStart);
-    const customEnd = parseSaleDate(salesTrendEnd);
-    salesTrendRangeStart = customStart ? startOfDay(customStart) : addDays(salesTrendToday, -29);
-    salesTrendRangeEnd = customEnd ? endOfDay(customEnd) : endOfDay(salesTrendToday);
-  }
-
-  if (salesTrendRangeStart.getTime() > salesTrendRangeEnd.getTime()) {
-    const swappedStart = startOfDay(salesTrendRangeEnd);
-    salesTrendRangeEnd = endOfDay(salesTrendRangeStart);
-    salesTrendRangeStart = swappedStart;
-  }
-
-  const salesTrendGroups = new Map<string, SalesTrendPoint>();
-  for (const sale of sales) {
-    const saleDate = parseSaleDate(sale.date);
-    if (!saleDate) {
-      continue;
-    }
-
-    const saleTime = saleDate.getTime();
-    if (saleTime < salesTrendRangeStart.getTime() || saleTime > salesTrendRangeEnd.getTime()) {
-      continue;
-    }
-
-    let bucketStart = startOfDay(saleDate);
-    if (salesTrendGrouping === "week") {
-      bucketStart = startOfWeek(saleDate);
-    } else if (salesTrendGrouping === "month") {
-      bucketStart = startOfMonth(saleDate);
-    } else if (salesTrendGrouping === "year") {
-      bucketStart = startOfYear(saleDate);
-    }
-
-    const key = `${salesTrendGrouping}-${toInputDateValue(bucketStart)}`;
-    const existing = salesTrendGroups.get(key);
-    if (existing) {
-      existing.amount += sale.amount;
-      existing.count += 1;
-    } else {
-      salesTrendGroups.set(key, {
-        key,
-        label: getTrendLabel(bucketStart, salesTrendGrouping),
-        amount: sale.amount,
-        count: 1,
-        start: bucketStart,
-      });
-    }
-  }
-
-  const salesTrendData = Array.from(salesTrendGroups.values()).sort((left, right) => left.start.getTime() - right.start.getTime());
-  const salesTrendMaxAmount = salesTrendData.reduce((max, item) => Math.max(max, item.amount), 0);
-  const salesTrendTotalAmount = salesTrendData.reduce((sum, item) => sum + item.amount, 0);
-  const salesTrendSalesCount = salesTrendData.reduce((sum, item) => sum + item.count, 0);
-  const salesTrendAverageTicket = salesTrendSalesCount > 0 ? salesTrendTotalAmount / salesTrendSalesCount : 0;
-  const salesTrendPeak = salesTrendData.reduce<SalesTrendPoint | null>(
-    (current, item) => (!current || item.amount > current.amount ? item : current),
-    null
-  );
-  const monthlyComparisonData: MonthlyComparisonPoint[] = Array.from({ length: 6 }, (_, index) => {
-    const monthDate = new Date(salesTrendToday.getFullYear(), salesTrendToday.getMonth() - (5 - index), 1);
-    return {
-      key: `${monthDate.getFullYear()}-${monthDate.getMonth() + 1}`,
-      label: monthDate.toLocaleDateString("fr-FR", { month: "short", year: "2-digit" }),
-      salesAmount: 0,
-      expensesAmount: 0,
-    };
-  });
-  const monthlyComparisonMap = new Map(monthlyComparisonData.map((item) => [item.key, item]));
-
-  for (const sale of sales) {
-    const saleDate = parseSaleDate(sale.date);
-    if (!saleDate) {
-      continue;
-    }
-
-    const key = `${saleDate.getFullYear()}-${saleDate.getMonth() + 1}`;
-    const bucket = monthlyComparisonMap.get(key);
-    if (bucket) {
-      bucket.salesAmount += sale.amount;
-    }
-  }
-
-  for (const expense of expenses) {
-    const expenseDate = parseSaleDate(expense.date);
-    if (!expenseDate) {
-      continue;
-    }
-
-    const key = `${expenseDate.getFullYear()}-${expenseDate.getMonth() + 1}`;
-    const bucket = monthlyComparisonMap.get(key);
-    if (bucket) {
-      bucket.expensesAmount += expense.amount;
-    }
-  }
-
-  const monthlyComparisonMax = monthlyComparisonData.reduce(
-    (max, item) => Math.max(max, item.salesAmount, item.expensesAmount),
-    0
-  );
-  const topClients = Array.from(
-    sales.reduce((map, sale) => {
-      const current = map.get(sale.clientName) ?? { clientName: sale.clientName, amount: 0, count: 0 };
-      current.amount += sale.amount;
-      current.count += 1;
-      map.set(sale.clientName, current);
-      return map;
-    }, new Map<string, { clientName: string; amount: number; count: number }>())
-  )
-    .map(([, value]) => value)
-    .sort((left, right) => right.amount - left.amount)
-    .slice(0, 5);
-  const topClientsMaxAmount = topClients.reduce((max, item) => Math.max(max, item.amount), 0);
-
-  const dashboardSalesToday = startOfDay(new Date());
-  let dashboardSalesRangeStart: Date | null = null;
-  let dashboardSalesRangeEnd: Date | null = null;
-
-  if (dashboardSalesPreset === "today") {
-    dashboardSalesRangeStart = dashboardSalesToday;
-    dashboardSalesRangeEnd = endOfDay(dashboardSalesToday);
-  } else if (dashboardSalesPreset === "7d") {
-    dashboardSalesRangeStart = addDays(dashboardSalesToday, -6);
-    dashboardSalesRangeEnd = endOfDay(dashboardSalesToday);
-  } else if (dashboardSalesPreset === "30d") {
-    dashboardSalesRangeStart = addDays(dashboardSalesToday, -29);
-    dashboardSalesRangeEnd = endOfDay(dashboardSalesToday);
-  } else if (dashboardSalesPreset === "90d") {
-    dashboardSalesRangeStart = addDays(dashboardSalesToday, -89);
-    dashboardSalesRangeEnd = endOfDay(dashboardSalesToday);
-  } else if (dashboardSalesPreset === "month") {
-    dashboardSalesRangeStart = startOfMonth(dashboardSalesToday);
-    dashboardSalesRangeEnd = endOfDay(dashboardSalesToday);
-  } else if (dashboardSalesPreset === "year") {
-    dashboardSalesRangeStart = startOfYear(dashboardSalesToday);
-    dashboardSalesRangeEnd = endOfDay(dashboardSalesToday);
-  } else if (dashboardSalesPreset === "custom") {
-    const customStart = parseSaleDate(dashboardSalesStart);
-    const customEnd = parseSaleDate(dashboardSalesEnd);
-    dashboardSalesRangeStart = customStart ? startOfDay(customStart) : null;
-    dashboardSalesRangeEnd = customEnd ? endOfDay(customEnd) : null;
-  }
-
-  if (dashboardSalesRangeStart && dashboardSalesRangeEnd && dashboardSalesRangeStart.getTime() > dashboardSalesRangeEnd.getTime()) {
-    const swappedStart = startOfDay(dashboardSalesRangeEnd);
-    dashboardSalesRangeEnd = endOfDay(dashboardSalesRangeStart);
-    dashboardSalesRangeStart = swappedStart;
-  }
-
-  const dashboardFilteredSales = sales.filter((sale) => {
-    if (!dashboardSalesRangeStart || !dashboardSalesRangeEnd) {
-      return true;
-    }
-
-    const saleDate = parseSaleDate(sale.date);
-    return (
-      saleDate !== null &&
-      saleDate.getTime() >= dashboardSalesRangeStart.getTime() &&
-      saleDate.getTime() <= dashboardSalesRangeEnd.getTime()
-    );
-  });
-  const dashboardFilteredSalesAmount = dashboardFilteredSales.reduce((sum, sale) => sum + sale.amount, 0);
   // Read from the initial stock table: the supply history only holds the last 100 movements.
   const initialStockByProduct = new Map(initialStocks.map((item) => [item.productId, item.quantity]));
   const stockRows = currentStock.map((item) => {
@@ -3740,13 +3521,11 @@ export default function App() {
   });
   const replenishmentHistoryUnits = filteredReplenishmentHistory.reduce((sum, item) => sum + item.quantity, 0);
   const replenishmentHistoryAmount = filteredReplenishmentHistory.reduce((sum, item) => sum + item.amount, 0);
-  const dashboardLowStockCount = currentStock.filter((item) => item.currentStock <= item.alertThreshold).length;
   // Products in rupture or low stock that no open order covers yet.
   const pendingOrderUnits = pendingUnitsByProduct(purchaseOrders);
   const productsToOrderCount = products.filter(
     (product) => product.quantity <= product.alertThreshold && suggestOrderQuantity(product, pendingOrderUnits.get(product.id) ?? 0).quantity > 0
   ).length;
-  const dashboardCounterSalesCount = sales.filter((sale) => sale.clientName === "Client comptoir").length;
   const expenseReportTopProduct = expenseReport?.productLines[0] ?? null;
   const expenseReportTopCategory = expenseReport?.serviceLines[0] ?? null;
   const expenseReportGeneratedAt = new Date().toLocaleString("fr-FR", {
@@ -4015,63 +3794,61 @@ export default function App() {
           </div>
 
           <label className="global-search-shell" aria-label="Recherche globale">
-            <span className="global-search-icon" aria-hidden="true">
-              Rechercher
-            </span>
+            <Icon name="search" />
             <input
               className="global-search-input"
               value={globalSearch}
               onChange={(event) => handleGlobalSearchChange(event.target.value)}
-              placeholder="Recherche globale..."
+              placeholder="Rechercher..."
             />
           </label>
 
           <div className="topbar-actions">
-            <span className={`status-chip ${syncStatus.online && repository.hasSupabaseConfig ? "online" : ""}`}>
-              {!repository.hasSupabaseConfig ? "Sync non configuree" : syncStatus.online ? "En ligne" : "Hors ligne"}
+            <span className={`status-chip ${repository.hasSupabaseConfig ? (syncStatus.online ? "online" : "offline") : ""}`}>
+              {!repository.hasSupabaseConfig ? "Sync non configurée" : syncStatus.online ? "En ligne" : "Hors ligne"}
             </span>
             {repository.isDesktop ? (
               <>
-            {syncStatus.pendingChanges > 0 ? (
-              <button
-                className={`status-chip sync-chip status-chip-button ${syncStatus.cloudHasChanges ? "warning" : ""}`}
-                type="button"
-                onClick={() => void handleOpenPendingSyncSelector()}
-                disabled={syncBusy}
-              >
-                {`En attente (${syncStatus.pendingChanges})`}
-              </button>
-            ) : (
-              <span className={`status-chip sync-chip ${syncStatus.cloudHasChanges ? "warning" : ""}`}>
-                {syncStatus.cloudHasChanges ? "Cloud modifie" : syncStatus.lastSyncedAt ? "Derniere sync OK" : "Sync non lancee"}
-              </span>
-            )}
-            <button
-              className="topbar-action-btn"
-              type="button"
-              onClick={handleSyncButtonClick}
-              disabled={syncBusy}
-            >
-              {syncBusy ? "Synchronisation..." : "Synchroniser"}
-            </button>
+                {syncStatus.pendingChanges > 0 ? (
+                  <button
+                    className="status-chip pending"
+                    type="button"
+                    title="Voir ce qui n'est pas encore envoyé"
+                    onClick={() => void handleOpenPendingSyncSelector()}
+                    disabled={syncBusy}
+                  >
+                    {`${syncStatus.pendingChanges} en attente`}
+                  </button>
+                ) : (
+                  <span className={`status-chip ${syncStatus.cloudHasChanges ? "pending" : ""}`}>
+                    {syncStatus.cloudHasChanges ? "Cloud modifié" : syncStatus.lastSyncedAt ? "À jour" : "Jamais synchronisé"}
+                  </span>
+                )}
+                <button className="topbar-action-btn main" type="button" onClick={handleSyncButtonClick} disabled={syncBusy}>
+                  <Icon name="sync" />
+                  {syncBusy ? "Synchronisation..." : "Synchroniser"}
+                </button>
                 {isSuperAdmin || isAdministrator ? (
                   <button
                     className="topbar-action-btn"
                     type="button"
-                    title="Copie de toutes les donnees de ce PC dans un fichier"
+                    title="Copie de toutes les données de ce PC dans un fichier"
                     onClick={() => void handleCreateBackup()}
                   >
+                    <Icon name="save" />
                     Sauvegarder
                   </button>
                 ) : null}
               </>
             ) : null}
             <div className="user-inline-card">
-              <span className="user-inline-name">{currentUser.email}</span>
-              <span className="role-pill">{currentUser.role}</span>
+              <span className="user-inline-name" title={currentUser.email}>
+                {currentUser.fullName || currentUser.email}
+              </span>
+              <span className="user-inline-role">{currentUser.role === "Employe" ? "Employé" : currentUser.role}</span>
             </div>
-            <button className="logout-square-btn" type="button" onClick={() => void handleLogout()} aria-label="Deconnexion">
-              Sortir
+            <button className="topbar-action-btn logout" type="button" onClick={() => void handleLogout()} aria-label="Se déconnecter" title="Se déconnecter">
+              <Icon name="logout" />
             </button>
           </div>
         </div>
@@ -4097,357 +3874,21 @@ export default function App() {
 
       <main className="content">
         {activeTab === "dashboard" && (
-          <>
-            <section className="hero-card">
-              <div className="hero-overview">
-                <p className="eyebrow">Vue d'ensemble</p>
-                <h1>Pilotage central de votre papeterie</h1>
-                <p className="hero-copy">
-                  Retrouvez dans un seul espace le suivi des produits, des clients, du stock,
-                  des ventes, des utilisateurs et des activites recentes.
-                </p>
-
-                <div className="hero-story-grid">
-                  <article className="hero-story-card">
-                    <span className="hero-story-label">A propos de l'entreprise</span>
-                    <h3>{COMPANY_NAME} est un etablissement de reference qui rapproche la technologie des besoins quotidiens.</h3>
-                    <p>
-                      Depuis plus de 4 ans, l'entreprise facilite l'acces a Internet, accompagne la
-                      population par des formations en informatique et propose des services pratiques
-                      tels que le secretariat, la papeterie, les impressions et d'autres prestations
-                      de proximite.
-                    </p>
-                    <p className="hero-story-note">
-                      Sa mission est d'offrir un service moderne, utile et accessible, avec une
-                      organisation claire pour mieux servir les clients au quotidien.
-                    </p>
-                    <div className="hero-activity-row">
-                      <span className="hero-activity-chip">Internet</span>
-                      <span className="hero-activity-chip">Formation</span>
-                      <span className="hero-activity-chip">Secretariat</span>
-                      <span className="hero-activity-chip">Papeterie</span>
-                      <span className="hero-activity-chip">Impression</span>
-                    </div>
-                  </article>
-
-                  <article className="hero-story-card accent">
-                    <span className="hero-story-label">Ce que fait l'application</span>
-                    <ul className="hero-feature-list">
-                      <li>Suivre les produits, les quantites, les seuils d'alerte et les mouvements de stock.</li>
-                      <li>Enregistrer les ventes, les services, les clients et les approvisionnements.</li>
-                      <li>Controler les depenses, les utilisateurs et l'historique des activites.</li>
-                      <li>Travailler en local sur desktop puis synchroniser avec Supabase quand Internet revient.</li>
-                    </ul>
-                  </article>
-                </div>
-
-                <div className="hero-pill-row">
-                  <span className="hero-pill">Papeterie</span>
-                  <span className="hero-pill">Stock & ventes</span>
-                  <span className="hero-pill">Mode hors ligne</span>
-                  <span className="hero-pill">Synchronisation cloud</span>
-                </div>
-              </div>
-
-              <div className="dashboard-summary">
-                <article className="metric-card">
-                  <span>Unites en stock</span>
-                  <strong>{metrics.totalStock.toLocaleString("fr-FR")}</strong>
-                </article>
-                <article className="metric-card">
-                  <span>Produits suivis</span>
-                  <strong>{metrics.totalProducts}</strong>
-                </article>
-                <article className="metric-card">
-                  <span>Ventes du jour</span>
-                  <strong>{metrics.dailySales}</strong>
-                </article>
-                <article className="metric-card">
-                  <span>Montant vendu</span>
-                  <strong>{formatCurrency(dashboardFilteredSalesAmount)}</strong>
-                  <div className="metric-card-inline-filter">
-                    <select
-                      value={dashboardSalesPreset}
-                      onChange={(event) => setDashboardSalesPreset(event.target.value as SalesPeriodPreset)}
-                    >
-                      <option value="today">Aujourd'hui</option>
-                      <option value="7d">7 derniers jours</option>
-                      <option value="30d">30 derniers jours</option>
-                      <option value="90d">90 derniers jours</option>
-                      <option value="month">Mois en cours</option>
-                      <option value="year">Annee en cours</option>
-                      <option value="all">Toutes les periodes</option>
-                      <option value="custom">Periode personnalisee</option>
-                    </select>
-                  </div>
-                  {dashboardSalesPreset === "custom" ? (
-                    <div className="metric-card-date-range">
-                      <input
-                        type="date"
-                        value={dashboardSalesStart}
-                        onChange={(event) => setDashboardSalesStart(event.target.value)}
-                      />
-                      <input
-                        type="date"
-                        value={dashboardSalesEnd}
-                        onChange={(event) => setDashboardSalesEnd(event.target.value)}
-                      />
-                    </div>
-                  ) : null}
-                </article>
-                <article className="metric-card warning">
-                  <span>Depenses engagees</span>
-                  <strong>{formatCurrency(metrics.totalExpenses ?? 0)}</strong>
-                </article>
-                <article className="metric-card success">
-                  <span>Solde net</span>
-                  <strong>{formatCurrency(metrics.netSalesAmount ?? 0)}</strong>
-                </article>
-                <article className="metric-card">
-                  <span>Fournisseurs</span>
-                  <strong>{metrics.suppliers}</strong>
-                </article>
-                <article className="metric-card warning">
-                  <span>Alertes stock</span>
-                  <strong>{dashboardLowStockCount}</strong>
-                </article>
-                <article className="metric-card neutral">
-                  <span>Clients comptoir</span>
-                  <strong>{dashboardCounterSalesCount}</strong>
-                </article>
-              </div>
-            </section>
-
-            <section className="dashboard-grid">
-              <article className="panel-card">
-                <div className="panel-header">
-                  <h2>Fonctionnement</h2>
-                </div>
-                <div className="status-stack">
-                  <span className="pill success">{repository.isDesktop ? "Pret a servir" : "Disponible partout"}</span>
-                  <span className="pill info">{repository.hasSupabaseConfig ? "Donnees securisees" : "Controle recommande"}</span>
-                  <span className="pill neutral">{loading ? "Mise a jour en cours..." : "Tout est en ordre"}</span>
-                </div>
-              </article>
-              <article className="panel-card">
-                <div className="panel-header">
-                  <h2>Synthese d'activite</h2>
-                </div>
-                <ul className="detail-list">
-                  <li>{products.length} produits suivis.</li>
-                  <li>{clients.length} clients enregistres.</li>
-                  <li>{users.length} utilisateurs disponibles.</li>
-                  <li>{currentStock.filter((item) => item.currentStock <= item.alertThreshold).length} alertes de stock.</li>
-                </ul>
-              </article>
-              <article className="panel-card">
-                <div className="panel-header">
-                  <h2>Points d'attention</h2>
-                </div>
-                <div className="dashboard-alerts">
-                  {canCreateInventory && productsToOrderCount > 0 ? (
-                    <button className="dashboard-alert-chip warning" type="button" onClick={() => setActiveTab("orders")}>
-                      {dashboardLowStockCount} stock(s) a surveiller : {productsToOrderCount} produit(s) a commander
-                    </button>
-                  ) : (
-                    <span className="dashboard-alert-chip warning">{dashboardLowStockCount} stock(s) a surveiller</span>
-                  )}
-                  {openDebts.length > 0 ? (
-                    <button
-                      className={`dashboard-alert-chip ${overdueDebts.length > 0 ? "danger" : "warning"}`}
-                      type="button"
-                      onClick={() => setActiveTab("debts")}
-                    >
-                      {openDebts.length} dette(s) client : {formatCurrency(totalOpenDebt)}
-                      {overdueDebts.length > 0 ? ` (${overdueDebts.length} en retard)` : ""}
-                    </button>
-                  ) : null}
-                  <span className="dashboard-alert-chip success">{metrics.dailySales} vente(s) aujourd'hui</span>
-                  <span className="dashboard-alert-chip neutral">{users.length} utilisateur(s) disponibles</span>
-                </div>
-              </article>
-              <article className="panel-card">
-                <div className="panel-header">
-                  <h2>Acces rapides</h2>
-                </div>
-                <div className="dashboard-actions">
-                  <button className="ghost-btn" type="button" onClick={() => setActiveTab("products")}>
-                    Ouvrir produits
-                  </button>
-                  <button className="ghost-btn" type="button" onClick={() => setActiveTab("sales")}>
-                    Ouvrir ventes
-                  </button>
-                  <button className="ghost-btn" type="button" onClick={() => setActiveTab("current-stock")}>
-                    Ouvrir stock
-                  </button>
-                </div>
-              </article>
-              <article className="panel-card sales-trends-card">
-                <div className="panel-header">
-                  <h2>Tendance des ventes</h2>
-                </div>
-                <div className="sales-trends-toolbar">
-                  <label>
-                    <span>Periode</span>
-                    <select value={salesTrendPreset} onChange={(event) => setSalesTrendPreset(event.target.value as SalesTrendPreset)}>
-                      <option value="7d">7 derniers jours</option>
-                      <option value="30d">30 derniers jours</option>
-                      <option value="90d">90 derniers jours</option>
-                      <option value="month">Mois en cours</option>
-                      <option value="year">Annee en cours</option>
-                      <option value="custom">Personnalisee</option>
-                    </select>
-                  </label>
-                  <label>
-                    <span>Regroupement</span>
-                    <select
-                      value={salesTrendGrouping}
-                      onChange={(event) => setSalesTrendGrouping(event.target.value as SalesTrendGrouping)}
-                    >
-                      <option value="day">Jour</option>
-                      <option value="week">Semaine</option>
-                      <option value="month">Mois</option>
-                      <option value="year">Annee</option>
-                    </select>
-                  </label>
-                  {salesTrendPreset === "custom" ? (
-                    <>
-                      <label>
-                        <span>Du</span>
-                        <input type="date" value={salesTrendStart} onChange={(event) => setSalesTrendStart(event.target.value)} />
-                      </label>
-                      <label>
-                        <span>Au</span>
-                        <input type="date" value={salesTrendEnd} onChange={(event) => setSalesTrendEnd(event.target.value)} />
-                      </label>
-                    </>
-                  ) : null}
-                </div>
-
-                <div className="sales-summary compact-summary sales-trends-summary">
-                  <div className="sales-indicator neutral">
-                    <span>Montant sur la periode</span>
-                    <strong>{formatCurrency(salesTrendTotalAmount)}</strong>
-                  </div>
-                  <div className="sales-indicator success">
-                    <span>Nombre de ventes</span>
-                    <strong>{salesTrendSalesCount}</strong>
-                  </div>
-                  <div className="sales-indicator neutral">
-                    <span>Panier moyen</span>
-                    <strong>{formatCurrency(salesTrendAverageTicket)}</strong>
-                  </div>
-                  <div className="sales-indicator warning">
-                    <span>Meilleure periode</span>
-                    <strong>{salesTrendPeak ? `${salesTrendPeak.label} - ${formatCurrency(salesTrendPeak.amount)}` : "Aucune vente"}</strong>
-                  </div>
-                </div>
-
-                {salesTrendData.length === 0 ? (
-                  <EmptyState
-                    title="Aucune vente sur cette periode"
-                    description="Change la periode ou enregistre de nouvelles ventes pour afficher le graphique."
-                  />
-                ) : (
-                  <div className="bar-chart" aria-label="Graphique des ventes par periode">
-                    {salesTrendData.map((item) => {
-                      const height = salesTrendMaxAmount > 0 ? Math.max((item.amount / salesTrendMaxAmount) * 100, 12) : 12;
-                      return (
-                        <div className="bar-wrap" key={item.key}>
-                          <strong>{formatCurrency(item.amount)}</strong>
-                          <div
-                            className="bar"
-                            style={{ height: `${height}%` }}
-                            title={`${item.label}: ${formatCurrency(item.amount)} pour ${item.count} vente(s)`}
-                          />
-                          <span>{item.label}</span>
-                          <small>{item.count} vente(s)</small>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </article>
-
-              <article className="panel-card">
-                <div className="panel-header">
-                  <h2>Ventes vs depenses</h2>
-                </div>
-                <p className="history-maintenance-note">Comparaison mensuelle sur les 6 derniers mois pour suivre l'equilibre de l'activite.</p>
-                {monthlyComparisonMax === 0 ? (
-                  <EmptyState
-                    title="Aucune donnee exploitable"
-                    description="Ajoutez des ventes ou des depenses pour alimenter ce graphique comparatif."
-                  />
-                ) : (
-                  <div className="comparison-chart" aria-label="Comparaison mensuelle des ventes et des depenses">
-                    {monthlyComparisonData.map((item) => {
-                      const salesHeight =
-                        monthlyComparisonMax > 0 ? Math.max((item.salesAmount / monthlyComparisonMax) * 100, item.salesAmount > 0 ? 10 : 0) : 0;
-                      const expensesHeight =
-                        monthlyComparisonMax > 0
-                          ? Math.max((item.expensesAmount / monthlyComparisonMax) * 100, item.expensesAmount > 0 ? 10 : 0)
-                          : 0;
-
-                      return (
-                        <div className="comparison-chart-item" key={item.key}>
-                          <strong>{item.label}</strong>
-                          <div className="comparison-chart-bars">
-                            <div
-                              className="comparison-bar sales"
-                              style={{ height: `${salesHeight}%` }}
-                              title={`Ventes ${item.label}: ${formatCurrency(item.salesAmount)}`}
-                            />
-                            <div
-                              className="comparison-bar expenses"
-                              style={{ height: `${expensesHeight}%` }}
-                              title={`Depenses ${item.label}: ${formatCurrency(item.expensesAmount)}`}
-                            />
-                          </div>
-                          <small>V {formatCurrency(item.salesAmount)}</small>
-                          <small>D {formatCurrency(item.expensesAmount)}</small>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </article>
-
-              <article className="panel-card">
-                <div className="panel-header">
-                  <h2>Top clients</h2>
-                </div>
-                <p className="history-maintenance-note">Les 5 clients qui ont genere le plus de chiffre d'affaires sur les ventes enregistrees.</p>
-                {topClients.length === 0 ? (
-                  <EmptyState
-                    title="Aucun classement disponible"
-                    description="Les meilleurs clients apparaitront ici des que les ventes seront enregistrees."
-                  />
-                ) : (
-                  <div className="ranking-list" aria-label="Classement des meilleurs clients">
-                    {topClients.map((item, index) => {
-                      const width = topClientsMaxAmount > 0 ? Math.max((item.amount / topClientsMaxAmount) * 100, 16) : 16;
-                      return (
-                        <div className="ranking-item" key={`${item.clientName}-${index}`}>
-                          <div className="ranking-head">
-                            <span className="ranking-index">{index + 1}</span>
-                            <div className="ranking-copy">
-                              <strong>{item.clientName}</strong>
-                              <small>{item.count} vente(s)</small>
-                            </div>
-                            <span className="ranking-value">{formatCurrency(item.amount)}</span>
-                          </div>
-                          <div className="ranking-track">
-                            <div className="ranking-fill" style={{ width: `${width}%` }} />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </article>
-            </section>
-          </>
+          <DashboardTab
+            userName={currentUser?.fullName ?? ""}
+            showFinances={isSuperAdmin || isAdministrator}
+            loading={loading}
+            sales={sales}
+            cybercafeSales={cybercafeSales}
+            expenses={expenses}
+            proformas={proformas}
+            currentStock={currentStock}
+            productsToOrderCount={productsToOrderCount}
+            openDebts={openDebts}
+            overdueDebts={overdueDebts}
+            onOpenTab={setActiveTab}
+            onOpenSale={(saleId) => void handleSelectSale(saleId)}
+          />
         )}
 
         {activeTab === "products" && (

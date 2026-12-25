@@ -1998,20 +1998,23 @@ export class LocalDatabase {
     // What each sale contains, for the "Detail" column of the sales list (one query for all sales).
     const lines = this.db
       .prepare(`
-        SELECT si.sale_id, 0 AS line_order, si.id AS line_id, p.name AS product_name, si.quantity, si.pack_label, si.pack_count
+        SELECT si.sale_id, 0 AS line_order, si.id AS line_id, p.name AS product_name, si.quantity, si.pack_label, si.pack_count, si.line_total
         FROM sale_items si
         INNER JOIN products p ON p.id = si.product_id
         UNION ALL
-        SELECT ssi.sale_id, 1 AS line_order, ssi.id AS line_id, sv.name AS product_name, ssi.quantity, NULL AS pack_label, NULL AS pack_count
+        SELECT ssi.sale_id, 1 AS line_order, ssi.id AS line_id, sv.name AS product_name, ssi.quantity, NULL AS pack_label, NULL AS pack_count, ssi.line_total
         FROM sale_service_items ssi
         INNER JOIN services sv ON sv.id = ssi.service_id
         ORDER BY sale_id, line_order, line_id
       `)
-      .all() as Array<{ sale_id: number; product_name: string; quantity: number; pack_label: string | null; pack_count: number | null }>;
-    const linesBySale = new Map<number, Array<{ productName: string; quantity: number; packLabel: string | null; packCount: number | null }>>();
+      .all() as Array<{ sale_id: number; product_name: string; quantity: number; pack_label: string | null; pack_count: number | null; line_total: number }>;
+    const linesBySale = new Map<
+      number,
+      Array<{ productName: string; quantity: number; packLabel: string | null; packCount: number | null; lineTotal: number }>
+    >();
     lines.forEach((line) => {
       const saleLines = linesBySale.get(line.sale_id) ?? [];
-      saleLines.push({ productName: line.product_name, quantity: line.quantity, packLabel: line.pack_label, packCount: line.pack_count });
+      saleLines.push({ productName: line.product_name, quantity: line.quantity, packLabel: line.pack_label, packCount: line.pack_count, lineTotal: line.line_total });
       linesBySale.set(line.sale_id, saleLines);
     });
 
@@ -2024,6 +2027,7 @@ export class LocalDatabase {
       paymentMethod: row.payment_method,
       itemsCount: row.items_count,
       itemsSummary: summarizeSaleLines(linesBySale.get(row.id) ?? []),
+      lines: (linesBySale.get(row.id) ?? []).map((line) => ({ name: line.productName, amount: line.lineTotal })),
       ...this.mapSaleCredit(row),
     }));
   }

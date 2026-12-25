@@ -553,12 +553,33 @@ function mapSupabaseDebtPayment(row: SupabaseDebtPaymentRow): DebtPayment {
 const SUPABASE_DEBT_PAYMENT_COLUMNS =
   "id, sale_id, amount, paid_at, payment_method, note, user:users(full_name), sale:sales(reference, client:clients(name))";
 
+const SUPABASE_PAGE_SIZE = 1000;
+
+/**
+ * Reads every row. Supabase returns 1000 rows at most per request: past that, totals would silently be wrong.
+ * The query must have a stable order (ending with the id).
+ */
+async function fetchAllRows<T>(
+  query: (from: number, to: number) => PromiseLike<{ data: unknown; error: { message?: string } | null }>
+): Promise<{ data: T[] | null; error: { message?: string } | null }> {
+  const rows: T[] = [];
+  for (;;) {
+    const page = await query(rows.length, rows.length + SUPABASE_PAGE_SIZE - 1);
+    if (page.error) return { data: null, error: page.error };
+    const pageRows = (page.data ?? []) as T[];
+    rows.push(...pageRows);
+    if (pageRows.length < SUPABASE_PAGE_SIZE) return { data: rows, error: null };
+  }
+}
+
 async function listSupabaseDebtPayments(saleId?: number): Promise<DebtPayment[]> {
   const client = getSupabaseClient();
-  let query = client.from("debt_payments").select(SUPABASE_DEBT_PAYMENT_COLUMNS);
-  if (saleId !== undefined) query = query.eq("sale_id", saleId);
-  const result = await query.order("paid_at", { ascending: false });
-  if (result.error && /does not exist|schema cache|could not find/i.test(result.error.message)) {
+  const result = await fetchAllRows<SupabaseDebtPaymentRow>((from, to) => {
+    let query = client.from("debt_payments").select(SUPABASE_DEBT_PAYMENT_COLUMNS);
+    if (saleId !== undefined) query = query.eq("sale_id", saleId);
+    return query.order("paid_at", { ascending: false }).order("id", { ascending: false }).range(from, to);
+  });
+  if (result.error && /does not exist|schema cache|could not find/i.test(result.error.message ?? "")) {
     throw new Error("Supabase n'est pas a jour pour les ventes a credit : executez database/supabase-credit-migration.sql.");
   }
   return (ensureData(result.data, result.error) as unknown as SupabaseDebtPaymentRow[]).map(mapSupabaseDebtPayment);
@@ -3380,11 +3401,14 @@ export const repository = {
     if (window.desktopApi) return window.desktopApi.listCybercafeSales();
 
     if (isSupabaseEnabled()) {
-      const result = await getSupabaseClient()
-        .from("cybercafe_sales")
-        .select("id, tariff_id, quantity, unit_price, total_amount, sold_at, payment_method, note, tariff:cybercafe_tariffs(name), user:users(full_name)")
-        .order("sold_at", { ascending: false })
-        .order("id", { ascending: false });
+      const result = await fetchAllRows((from, to) =>
+        getSupabaseClient()
+          .from("cybercafe_sales")
+          .select("id, tariff_id, quantity, unit_price, total_amount, sold_at, payment_method, note, tariff:cybercafe_tariffs(name), user:users(full_name)")
+          .order("sold_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, to)
+      );
       const rows = ensureData(result.data, result.error) as SupabaseCybercafeSaleRow[];
       return rows.map((row) => ({
         id: row.id,
@@ -3493,29 +3517,38 @@ export const repository = {
 
     if (isSupabaseEnabled()) {
       const client = getSupabaseClient();
-      const salesResult = await client
-        .from("sales")
-        .select(SUPABASE_SALE_COLUMNS)
-        .order("id", { ascending: false });
+      const salesResult = await fetchAllRows<SupabaseSaleRow>((from, to) =>
+        client.from("sales").select(SUPABASE_SALE_COLUMNS).order("id", { ascending: false }).range(from, to)
+      );
       const [itemsResult, serviceItemsResult, payments] = await Promise.all([
-        client.from("sale_items").select("sale_id, quantity, pack_label, pack_count, product:products(name)").order("id", { ascending: true }),
-        client.from("sale_service_items").select("sale_id, quantity, service:services(name)").order("id", { ascending: true }),
+        fetchAllRows((from, to) =>
+          client
+            .from("sale_items")
+            .select("sale_id, quantity, pack_label, pack_count, line_total, product:products(name)")
+            .order("id", { ascending: true })
+            .range(from, to)
+        ),
+        fetchAllRows((from, to) =>
+          client.from("sale_service_items").select("sale_id, quantity, line_total, service:services(name)").order("id", { ascending: true }).range(from, to)
+        ),
         listSupabaseDebtPayments(),
       ]);
       const repaidBySale = sumRepaymentsBySale(payments);
 
       const salesRows = ensureData(salesResult.data, salesResult.error) as SupabaseSaleRow[];
       const itemsRows = ensureData(itemsResult.data, itemsResult.error) as Array<
-        Pick<SupabaseSaleItemRow, "sale_id" | "quantity" | "pack_label" | "pack_count" | "product">
+        Pick<SupabaseSaleItemRow, "sale_id" | "quantity" | "pack_label" | "pack_count" | "line_total" | "product">
       >;
       const serviceItemsRows = ensureData(serviceItemsResult.data, serviceItemsResult.error) as Array<{
         sale_id: number;
         quantity: number;
+        line_total: number;
         service?: { name: string | null } | Array<{ name: string | null }> | null;
       }>;
       // What each sale contains, for the "Detail" column of the sales list.
-      const linesBySale = new Map<number, Array<{ productName: string; quantity: number; packLabel: string | null; packCount: number | null }>>();
-      const addLine = (saleId: number, line: { productName: string; quantity: number; packLabel: string | null; packCount: number | null }) => {
+      type SoldLine = { productName: string; quantity: number; packLabel: string | null; packCount: number | null; lineTotal: number };
+      const linesBySale = new Map<number, SoldLine[]>();
+      const addLine = (saleId: number, line: SoldLine) => {
         const saleLines = linesBySale.get(saleId) ?? [];
         saleLines.push(line);
         linesBySale.set(saleId, saleLines);
@@ -3526,10 +3559,17 @@ export const repository = {
           quantity: Number(row.quantity),
           packLabel: row.pack_label ?? null,
           packCount: row.pack_count ?? null,
+          lineTotal: Number(row.line_total),
         });
       });
       serviceItemsRows.forEach((row) => {
-        addLine(row.sale_id, { productName: relationFirst(row.service)?.name ?? "Service", quantity: Number(row.quantity), packLabel: null, packCount: null });
+        addLine(row.sale_id, {
+          productName: relationFirst(row.service)?.name ?? "Service",
+          quantity: Number(row.quantity),
+          packLabel: null,
+          packCount: null,
+          lineTotal: Number(row.line_total),
+        });
       });
 
       return salesRows.map((row) => ({
@@ -3541,6 +3581,7 @@ export const repository = {
         paymentMethod: row.payment_method,
         itemsCount: linesBySale.get(row.id)?.length ?? 0,
         itemsSummary: summarizeSaleLines(linesBySale.get(row.id) ?? []),
+        lines: (linesBySale.get(row.id) ?? []).map((line) => ({ name: line.productName, amount: line.lineTotal })),
         ...mapSupabaseSaleCredit(row, repaidBySale.get(row.id) ?? 0),
       }));
     }
@@ -5017,10 +5058,14 @@ export const repository = {
 
     if (isSupabaseEnabled()) {
       const client = getSupabaseClient();
-      const result = await client
-        .from("expenses")
-        .select("id, detail, nature, amount, expense_date, approved_by, purpose, user_id, user:users(full_name)")
-        .order("expense_date", { ascending: false });
+      const result = await fetchAllRows((from, to) =>
+        client
+          .from("expenses")
+          .select("id, detail, nature, amount, expense_date, approved_by, purpose, user_id, user:users(full_name)")
+          .order("expense_date", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, to)
+      );
       const rows = ensureData(result.data, result.error) as SupabaseExpenseRow[];
 
       return rows.map((row) => ({

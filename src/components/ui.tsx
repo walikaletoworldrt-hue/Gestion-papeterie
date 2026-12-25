@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Icon } from "./icons";
 
 export function Modal({
   title,
@@ -44,7 +45,7 @@ export function EmptyState({
   return (
     <div className="empty-state">
       <div className="empty-state-icon" aria-hidden="true">
-        ...
+        <Icon name="document" size={26} />
       </div>
       <h3>{title}</h3>
       <p>{description}</p>

@@ -249,6 +249,8 @@ export type SaleRecord = {
   itemsCount: number;
   /** What was sold, on one line ("2 x Cahier, 1 Rame Papier A4"), shown in the sales list. */
   itemsSummary?: string;
+  /** Products and services sold, with their amount (dashboard ranking). */
+  lines?: Array<{ name: string; amount: number }>;
   /** Sale on credit: the client pays later, all or part. */
   isCredit: boolean;
   /** Paid so far: down payment at the sale plus later repayments (the full amount for a cash sale). */
