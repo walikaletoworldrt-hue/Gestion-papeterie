@@ -4,6 +4,7 @@ import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { LocalDatabase } from "./database";
 import { buildInvoiceHtml } from "./invoice-template";
 import { COMPANY_NAME } from "../src/lib/company";
+import { normalizeWhatsappNumber, whatsappUrl } from "../src/lib/whatsapp";
 import type { ClientDocumentProfileDraft, DocumentCurrency, DocumentMarkKind, ProformaDraft, SyncSnapshot } from "../src/types";
 import type { RowSyncPulledChanges, RowSyncPushedRow } from "../src/lib/row-sync-schema";
 import type {
@@ -284,6 +285,10 @@ function registerIpc() {
   );
   ipcMain.handle("users:get-sync-credentials", () => database.getCurrentSyncCredentials());
   ipcMain.handle("users:restore-session", (_event, userId: number) => database.restoreUserSession(userId));
+  ipcMain.handle("whatsapp:open", (_event, number: string | null, message: string) =>
+    // The address is built here: the page can only open WhatsApp, nothing else.
+    shell.openExternal(whatsappUrl(number ? normalizeWhatsappNumber(`+${number}`) : null, String(message)))
+  );
   ipcMain.handle("users:logout", () => {
     database.logoutUser();
   });

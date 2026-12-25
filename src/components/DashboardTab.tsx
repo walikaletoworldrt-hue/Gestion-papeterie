@@ -18,7 +18,7 @@ import {
 import { formatOrderDate, formatPrice } from "../lib/purchase-orders";
 import { toLocalDay } from "../lib/sale-client";
 import type { CybercafeSale, ExpenseItem, Proforma, SaleRecord, StockRow, TabId } from "../types";
-import { dayBefore, historyDayLabel } from "../lib/history-access";
+import { historyLabel, historyRange } from "../lib/history-access";
 import { HistoryDaySelect, type HistoryChoice } from "./HistoryDaySelect";
 import { Icon, type IconName } from "./icons";
 import { EmptyState } from "./ui";
@@ -79,14 +79,15 @@ export function DashboardTab({
   const [customStart, setCustomStart] = useState(() => `${today.slice(0, 7)}-01`);
   const [customEnd, setCustomEnd] = useState(today);
 
-  const limitedDay = historyChoice ? dayBefore(historyChoice.today, historyChoice.daysAgo) : null;
+  const historyPick = historyChoice?.pick ?? null;
 
   const figures = useMemo(() => {
     const data = { sales, cybercafeSales, expenses };
-    const range = limitedDay
-      ? { start: limitedDay, end: limitedDay }
+    const range =
+      historyPick !== null
+      ? historyRange(today, historyPick)
       : resolveRange(preset, today, { firstDay: firstActivityDay(data), customStart, customEnd });
-    const before = limitedDay ? null : previousRange(preset, range);
+    const before = historyPick !== null ? null : previousRange(preset, range);
     const totals = computeTotals(data, range);
     return {
       range,
@@ -96,7 +97,7 @@ export function DashboardTab({
       articles: topArticles(sales, range),
       latest: latestSales(sales),
     };
-  }, [sales, cybercafeSales, expenses, preset, customStart, customEnd, today, limitedDay]);
+  }, [sales, cybercafeSales, expenses, preset, customStart, customEnd, today, historyPick]);
 
   const { totals, range } = figures;
   const lowStock = currentStock.filter((item) => item.currentStock <= item.alertThreshold);
@@ -192,11 +193,13 @@ export function DashboardTab({
             </i>
             {!historyChoice
               ? "Ventes"
-              : historyChoice.daysAgo === 0
+              : historyPick === 0
                 ? "Ventes du jour"
-                : historyChoice.daysAgo === 1
+                : historyPick === 1
                   ? "Ventes d'hier"
-                  : `Ventes du ${historyDayLabel(historyChoice.today, historyChoice.daysAgo)}`}
+                  : historyPick === "week"
+                    ? "Ventes des 7 derniers jours"
+                    : `Ventes du ${historyLabel(historyChoice.today, historyChoice.pick)}`}
           </span>
           <strong>{loading ? "..." : formatPrice(totals.salesAmount)}</strong>
           <small>
@@ -280,7 +283,7 @@ export function DashboardTab({
 
       {showFinances ? (
         <>
-          {limitedDay ? null : (
+          {range.start === range.end && historyChoice ? null : (
           <section className="dash-card">
             <div className="dash-card-head">
               <h2>Ventes par {figures.chart.grouping}</h2>
@@ -318,7 +321,7 @@ export function DashboardTab({
               <div className="dash-card-head">
                 <h2>Dernières ventes</h2>
                 <button className="dash-link" type="button" onClick={() => onOpenTab("sales")}>
-                  {limitedDay ? "Voir les ventes" : "Toutes les ventes"}
+                  {historyChoice ? "Voir les ventes" : "Toutes les ventes"}
                 </button>
               </div>
               {sales.length === 0 ? (

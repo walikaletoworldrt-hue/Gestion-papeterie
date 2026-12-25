@@ -4,13 +4,15 @@ import { ClientDocumentsPanel } from "./components/ClientDocumentsPanel";
 import { DashboardTab } from "./components/DashboardTab";
 import { HistoryDaySelect, type HistoryChoice } from "./components/HistoryDaySelect";
 import { IdleGuard } from "./components/IdleGuard";
+import { ReportPeriodModal } from "./components/ReportPeriodModal";
 import { Icon } from "./components/icons";
 import { DocumentMarksPanel } from "./components/DocumentMarksPanel";
 import { PurchaseOrdersTab } from "./components/PurchaseOrdersTab";
 import { ProformasTab } from "./components/ProformasTab";
-import { computeTotals, saleDay, toDay } from "./lib/dashboard";
+import { addDaysTo, computeTotals, firstActivityDay, saleDay, toDay, type DayRange } from "./lib/dashboard";
 import { NO_DOCUMENT_MARKS } from "./lib/document-marks";
-import { dayBefore, historyDayLabel, historyDaysAllowed, rowsOfDay } from "./lib/history-access";
+import { historyDaysAllowed, historyLabel, historyRange, rangeLabel, rowsInRange, type HistoryPick } from "./lib/history-access";
+import { buildReportMessage, normalizeWhatsappNumber, whatsappUrl } from "./lib/whatsapp";
 import { isSessionStale, saveLastActivity } from "./lib/idle";
 import { normalizeRate, readSavedRate, saveRate } from "./lib/currency";
 import { canPriceAndDeleteProformas } from "./lib/proformas";
@@ -75,6 +77,7 @@ const tabs: { id: TabId; label: string }[] = [
 ];
 
 const stockWeeklyLaborCostStorageKey = "walikale-stock-weekly-labor-cost";
+const reportWhatsappStorageKey = "walikale-report-whatsapp";
 const cybercafeReportEmailStorageKey = "walikale-cybercafe-report-email";
 const defaultCybercafeReportEmail = "ahmadroberto09@gmail.com";
 const previousCybercafeReportEmail = "walikaletoworld@gmail.com";
@@ -156,7 +159,7 @@ const emptyExpenseDraft: ExpenseDraft = {
 };
 
 const userRoles: UserRole[] = ["Administrateur", "Super admin", "Employe"];
-type ModalId = "debtPayment" | "product" | "service" | "sale" | "user" | "saleDetail" | "password" | "replenishment" | "supplyHistory" | "expense" | "expenseReport" | "cybercafeSale" | "initialStockCorrection";
+type ModalId = "debtPayment" | "product" | "service" | "sale" | "user" | "saleDetail" | "password" | "replenishment" | "supplyHistory" | "expense" | "expenseReport" | "reportPeriod" | "cybercafeSale" | "initialStockCorrection";
 type ToastState = {
   tone: "success" | "error" | "info";
   message: string;
@@ -239,7 +242,6 @@ type ReplenishmentDraft = {
 };
 
 type SalesPeriodPreset = "all" | "today" | "7d" | "30d" | "90d" | "month" | "year" | "custom";
-type ExpenseReportPeriodPreset = "today" | "30d" | "month" | "year" | "all" | "custom";
 type HistoryVisibilityPreset = "3m" | "6m" | "12m" | "all";
 type HistoryCleanupPreset = 6 | 12 | 24 | "all";
 
@@ -1038,7 +1040,7 @@ export default function App() {
   const [debtSearch, setDebtSearch] = useState("");
   const [allCybercafeSales, setCybercafeSales] = useState<CybercafeSale[]>([]);
   const [allMikhmonSales, setMikhmonSales] = useState<MikhmonSale[]>([]);
-  const [historyDaysAgo, setHistoryDaysAgo] = useState(0);
+  const [historyPick, setHistoryPick] = useState<HistoryPick>(0);
   const [currentStock, setCurrentStock] = useState<StockRow[]>([]);
   const [invoiceSeriesInfo, setInvoiceSeriesInfo] = useState<InvoiceSeriesInfo | null>(null);
   const [deviceCodeDraft, setDeviceCodeDraft] = useState("");
@@ -1117,9 +1119,7 @@ export default function App() {
   const [stockStatusFilter, setStockStatusFilter] = useState("Tous");
   const [userSearch, setUserSearch] = useState("");
   const [expenseSearch, setExpenseSearch] = useState("");
-  const [expenseReportPeriodPreset, setExpenseReportPeriodPreset] = useState<ExpenseReportPeriodPreset>("month");
-  const [expenseReportPeriodStart, setExpenseReportPeriodStart] = useState(() => toInputDateValue(startOfMonth(new Date())));
-  const [expenseReportPeriodEnd, setExpenseReportPeriodEnd] = useState(() => toInputDateValue(new Date()));
+  const [reportWhatsapp, setReportWhatsapp] = useState(() => localStorage.getItem(reportWhatsappStorageKey) ?? "");
   const [historySearch, setHistorySearch] = useState("");
   const [historyVisibilityPreset, setHistoryVisibilityPreset] = useState<HistoryVisibilityPreset>("12m");
   const [historyCleanupPreset, setHistoryCleanupPreset] = useState<HistoryCleanupPreset>(12);
@@ -1171,24 +1171,32 @@ export default function App() {
   const canSellCredit = canSellOnCredit(currentUser?.role);
   const isCreditSaleDraft = saleDraft.paymentMethod === CREDIT_PAYMENT_METHOD;
   const debtToday = toLocalDay();
-  // Everyone but the super administrator sees one day at a time, on every screen.
-  // Use the "all..." lists only for client debts, which stay visible until they are paid.
+  // Everyone but the super administrator sees the last days only, on every screen.
+  // Use the "all..." lists only for client debts, which stay visible until they are paid, and inside
+  // the report, which checks its own dates.
   const daysAllowed = historyDaysAllowed(currentUser?.role);
   const historyChoice: HistoryChoice | null =
     daysAllowed === null
       ? null
-      : { today: debtToday, daysAgo: Math.min(historyDaysAgo, daysAllowed - 1), daysAllowed, onChange: setHistoryDaysAgo };
-  const visibleDay = historyChoice ? dayBefore(debtToday, historyChoice.daysAgo) : null;
-  const sales = rowsOfDay(allSales, saleDay, visibleDay);
-  const cybercafeSales = rowsOfDay(allCybercafeSales, (sale) => toDay(sale.date), visibleDay);
-  const mikhmonSales = rowsOfDay(allMikhmonSales, (ticket) => toDay(ticket.date), visibleDay);
-  const expenses = rowsOfDay(allExpenses, (expense) => toDay(expense.date), visibleDay);
-  const debtPayments = rowsOfDay(allDebtPayments, (payment) => toDay(payment.paidOn), visibleDay);
+      : {
+          today: debtToday,
+          pick: (historyPick === "week" ? 7 : historyPick + 1) <= daysAllowed ? historyPick : 0,
+          daysAllowed,
+          onChange: setHistoryPick,
+        };
+  const visibleRange = historyChoice ? historyRange(debtToday, historyChoice.pick) : null;
+  const oldestVisibleDay = daysAllowed === null ? null : addDaysTo(debtToday, 1 - daysAllowed);
+  const sales = rowsInRange(allSales, saleDay, visibleRange);
+  const cybercafeSales = rowsInRange(allCybercafeSales, (sale) => toDay(sale.date), visibleRange);
+  const mikhmonSales = rowsInRange(allMikhmonSales, (ticket) => toDay(ticket.date), visibleRange);
+  const expenses = rowsInRange(allExpenses, (expense) => toDay(expense.date), visibleRange);
+  const debtPayments = rowsInRange(allDebtPayments, (payment) => toDay(payment.paidOn), visibleRange);
   const repaidBySale = allDebtPayments.reduce((map, payment) => {
     map.set(payment.saleId, (map.get(payment.saleId) ?? 0) + payment.amount);
     return map;
   }, new Map<number, number>());
-  const creditSales = allSales.filter((sale) => sale.isCredit && (visibleDay === null || sale.balanceDue > 0 || saleDay(sale) === visibleDay));
+  const recentSaleIds = new Set(sales.map((sale) => sale.id));
+  const creditSales = allSales.filter((sale) => sale.isCredit && (sale.balanceDue > 0 || recentSaleIds.has(sale.id)));
   const openDebts = creditSales.filter((sale) => sale.balanceDue > 0);
   const overdueDebts = openDebts.filter((sale) => isDebtOverdue(sale.balanceDue, sale.dueDate, debtToday));
   const totalOpenDebt = roundMoney(openDebts.reduce((sum, sale) => sum + sale.balanceDue, 0));
@@ -1652,7 +1660,7 @@ export default function App() {
       }
 
       saveLastActivity();
-      setHistoryDaysAgo(0);
+      setHistoryPick(0);
       await loadData();
       setCurrentUser(authenticatedUser);
       window.sessionStorage.setItem(sessionStorageKey, String(authenticatedUser.id));
@@ -1891,8 +1899,8 @@ export default function App() {
       showToast("error", "Saisissez l'adresse e-mail du responsable.");
       return;
     }
-    const period = visibleDay !== null
-      ? `du ${formatDateOnly(visibleDay)}`
+    const period = visibleRange
+      ? rangeLabel(debtToday, visibleRange).toLowerCase()
       : cybercafeReportStart || cybercafeReportEnd
       ? `du ${cybercafeReportStart ? formatDateOnly(cybercafeReportStart) : "debut"} au ${cybercafeReportEnd ? formatDateOnly(cybercafeReportEnd) : "aujourd'hui"}`
       : "pour tout l'historique";
@@ -1969,78 +1977,81 @@ export default function App() {
     setActiveModal("expense");
   }
 
-  async function openExpenseReportModal() {
+  /** Accounts limited to one day at a time get the report of that day; the others choose the dates. */
+  function openReport() {
+    if (daysAllowed !== null && daysAllowed < 7) {
+      void openExpenseReportModal(visibleRange ?? historyRange(debtToday, 0));
+      return;
+    }
+    setActiveModal("reportPeriod");
+  }
+
+  function reportShortcuts(): Array<{ label: string; range: DayRange }> {
+    const recent = ([0, 1, "week"] as HistoryPick[]).map((pick) => ({ label: historyLabel(debtToday, pick), range: historyRange(debtToday, pick) }));
+    if (oldestVisibleDay) return recent;
+    const first = firstActivityDay({ sales: allSales, cybercafeSales: allCybercafeSales, expenses: allExpenses });
+    return [
+      ...recent,
+      { label: "Mois en cours", range: { start: `${debtToday.slice(0, 7)}-01`, end: debtToday } },
+      { label: "Année en cours", range: { start: `${debtToday.slice(0, 4)}-01-01`, end: debtToday } },
+      { label: "Depuis le début", range: { start: first && first < debtToday ? first : debtToday, end: debtToday } },
+    ];
+  }
+
+  function updateReportWhatsapp(value: string) {
+    if (!isSuperAdmin) {
+      return;
+    }
+    setReportWhatsapp(value);
+    localStorage.setItem(reportWhatsappStorageKey, value);
+  }
+
+  async function sendReportByWhatsapp() {
+    if (!expenseReport) {
+      return;
+    }
+    const number = normalizeWhatsappNumber(reportWhatsapp);
+    if (reportWhatsapp.trim() && !number) {
+      showToast("error", "Le numéro WhatsApp n'est pas correct. Exemple : +243 812 345 678.");
+      return;
+    }
+    const message = buildReportMessage({
+      company: COMPANY_NAME,
+      period: expenseReport.periodLabel,
+      sold: expenseReport.totalSalesAmount,
+      collected: expenseReport.collectedAmount,
+      expenses: expenseReport.totalExpensesAmount,
+      balance: expenseReport.netBalance,
+      debts: expenseReport.outstandingDebtTotal,
+      overdueDebts: expenseReport.overdueDebtTotal,
+      author: currentUser?.fullName || currentUser?.username || "Utilisateur",
+    });
+    try {
+      if (window.desktopApi) {
+        await window.desktopApi.openWhatsapp(number, message);
+      } else {
+        window.open(whatsappUrl(number, message), "_blank", "noopener");
+      }
+      showToast("info", "WhatsApp s'ouvre avec le résumé. Vérifiez puis appuyez sur Envoyer.");
+    } catch {
+      showToast("error", "Impossible d'ouvrir WhatsApp sur ce poste.");
+    }
+  }
+
+  async function openExpenseReportModal(range: DayRange) {
+    // Checked here too, whatever the screen that asked for the report.
+    if (oldestVisibleDay && range.start < oldestVisibleDay) {
+      showAccessDenied("Votre profil ne permet pas de voir des ventes aussi anciennes.");
+      return;
+    }
+
     try {
       setExpenseReportBusy(true);
-      const reportToday = startOfDay(new Date());
-      let reportRangeStart = startOfMonth(reportToday);
-      let reportRangeEnd = endOfDay(reportToday);
-
-      if (visibleDay !== null) {
-        reportRangeStart = startOfDay(parseSaleDate(visibleDay) ?? reportToday);
-        reportRangeEnd = endOfDay(reportRangeStart);
-      } else if (expenseReportPeriodPreset === "today") {
-        reportRangeStart = reportToday;
-        reportRangeEnd = endOfDay(reportToday);
-      } else if (expenseReportPeriodPreset === "30d") {
-        reportRangeStart = addDays(reportToday, -29);
-        reportRangeEnd = endOfDay(reportToday);
-      } else if (expenseReportPeriodPreset === "year") {
-        reportRangeStart = startOfYear(reportToday);
-        reportRangeEnd = endOfDay(reportToday);
-      } else if (expenseReportPeriodPreset === "all") {
-        reportRangeStart = new Date(2000, 0, 1);
-        reportRangeEnd = endOfDay(reportToday);
-      } else if (expenseReportPeriodPreset === "custom") {
-        const customStart = expenseReportPeriodStart ? parseSaleDate(expenseReportPeriodStart) : null;
-        const customEnd = expenseReportPeriodEnd ? parseSaleDate(expenseReportPeriodEnd) : null;
-        reportRangeStart = customStart ? startOfDay(customStart) : startOfMonth(reportToday);
-        reportRangeEnd = customEnd ? endOfDay(customEnd) : endOfDay(reportToday);
-      }
-
-      if (reportRangeStart.getTime() > reportRangeEnd.getTime()) {
-        showToast("error", "La date de debut du rapport doit etre avant la date de fin.");
-        return;
-      }
-
-      const filteredSales = sales.filter((sale) => {
-        const saleDate = parseSaleDate(sale.date);
-        if (!saleDate) {
-          return false;
-        }
-
-        const normalized = startOfDay(saleDate);
-        return normalized.getTime() >= reportRangeStart.getTime() && normalized.getTime() <= reportRangeEnd.getTime();
-      });
-      const filteredExpenses = expenses.filter((item) => {
-        const expenseDate = parseSaleDate(item.date);
-        if (!expenseDate) {
-          return false;
-        }
-
-        const normalized = startOfDay(expenseDate);
-        return normalized.getTime() >= reportRangeStart.getTime() && normalized.getTime() <= reportRangeEnd.getTime();
-      });
-      const filteredCybercafeSales = cybercafeSales.filter((sale) => {
-        const saleDate = parseSaleDate(sale.date);
-        if (!saleDate) return false;
-        const normalized = startOfDay(saleDate);
-        return normalized.getTime() >= reportRangeStart.getTime() && normalized.getTime() <= reportRangeEnd.getTime();
-      });
-      const periodLabel =
-        historyChoice && visibleDay !== null
-          ? `${historyDayLabel(debtToday, historyChoice.daysAgo)} (${formatDateOnly(visibleDay)})`
-          : expenseReportPeriodPreset === "today"
-          ? "Aujourd'hui"
-          : expenseReportPeriodPreset === "30d"
-            ? "30 derniers jours"
-            : expenseReportPeriodPreset === "month"
-              ? "Mois en cours"
-              : expenseReportPeriodPreset === "year"
-                ? "Annee en cours"
-                : expenseReportPeriodPreset === "all"
-                  ? "Toutes les periodes"
-                  : `Du ${formatDateOnly(expenseReportPeriodStart)} au ${formatDateOnly(expenseReportPeriodEnd)}`;
+      const filteredSales = rowsInRange(allSales, saleDay, range);
+      const filteredExpenses = rowsInRange(allExpenses, (expense) => toDay(expense.date), range);
+      const filteredCybercafeSales = rowsInRange(allCybercafeSales, (sale) => toDay(sale.date), range);
+      const filteredDebtPayments = rowsInRange(allDebtPayments, (payment) => toDay(payment.paidOn), range);
+      const periodLabel = rangeLabel(debtToday, range);
 
       const saleDetails = await Promise.all(filteredSales.map((sale) => repository.getSaleDetail(sale.id)));
       const productTotals = new Map<number, { productId: number; productName: string; category: string; quantity: number; amount: number }>();
@@ -2086,14 +2097,8 @@ export default function App() {
       const totalSalesAmount = filteredSales.reduce((sum, sale) => sum + sale.amount, 0) + cybercafeAmount;
       const totalExpensesAmount = filteredExpenses.reduce((sum, item) => sum + item.amount, 0);
       // Credit: only money really received counts in the balance; what clients still owe is shown apart.
-      const isInReportRange = (value: string) => {
-        const day = parseSaleDate(value);
-        if (!day) return false;
-        const normalized = startOfDay(day);
-        return normalized.getTime() >= reportRangeStart.getTime() && normalized.getTime() <= reportRangeEnd.getTime();
-      };
       const repaymentsAmount = roundMoney(
-        debtPayments.filter((payment) => isInReportRange(payment.paidOn)).reduce((sum, payment) => sum + payment.amount, 0)
+        filteredDebtPayments.reduce((sum, payment) => sum + payment.amount, 0)
       );
       const collectedAmount = roundMoney(
         filteredSales.reduce((sum, sale) => sum + paidAtSale(sale), 0) + repaymentsAmount + cybercafeAmount
@@ -2912,8 +2917,8 @@ export default function App() {
   const allReplenishmentProducts = products.filter((item) => replenishedProductNames.has(normalizeText(item.name)));
   const replenishmentProducts = filteredProducts.filter((item) => replenishedProductNames.has(normalizeText(item.name)));
 
-  const cybercafeReportRangeStart = parseSaleDate(visibleDay ?? cybercafeReportStart);
-  const cybercafeReportRangeEnd = parseSaleDate(visibleDay ?? cybercafeReportEnd);
+  const cybercafeReportRangeStart = parseSaleDate(visibleRange?.start ?? cybercafeReportStart);
+  const cybercafeReportRangeEnd = parseSaleDate(visibleRange?.end ?? cybercafeReportEnd);
   const filteredCybercafeSales = cybercafeSales.filter((sale) => {
     const date = parseSaleDate(sale.date);
     if (!date) return false;
@@ -2999,9 +3004,9 @@ export default function App() {
   let salesPeriodRangeStart: Date | null = null;
   let salesPeriodRangeEnd: Date | null = null;
 
-  if (visibleDay !== null) {
-    salesPeriodRangeStart = startOfDay(parseSaleDate(visibleDay) ?? salesPeriodToday);
-    salesPeriodRangeEnd = endOfDay(salesPeriodRangeStart);
+  if (visibleRange) {
+    salesPeriodRangeStart = startOfDay(parseSaleDate(visibleRange.start) ?? salesPeriodToday);
+    salesPeriodRangeEnd = endOfDay(parseSaleDate(visibleRange.end) ?? salesPeriodToday);
   } else if (salesPeriodPreset === "today") {
     salesPeriodRangeStart = salesPeriodToday;
     salesPeriodRangeEnd = endOfDay(salesPeriodToday);
@@ -4191,53 +4196,16 @@ export default function App() {
                     Nouvelle depense
                   </button>
                 ) : null}
-                <button className="ghost-btn" type="button" onClick={() => void openExpenseReportModal()} disabled={expenseReportBusy}>
-                  {expenseReportBusy ? "Generation..." : "Generer le rapport complet"}
+                <button className="ghost-btn" type="button" onClick={openReport} disabled={expenseReportBusy}>
+                  {expenseReportBusy ? "Préparation..." : "Générer un rapport"}
                 </button>
               </div>
             </div>
-            <div className="sales-trends-toolbar">
-              {!historyChoice ? (
-                <>
-              <label>
-                <span>Periode du rapport</span>
-                <select
-                  value={expenseReportPeriodPreset}
-                  onChange={(event) => setExpenseReportPeriodPreset(event.target.value as ExpenseReportPeriodPreset)}
-                >
-                  <option value="today">Aujourd'hui</option>
-                  <option value="30d">30 derniers jours</option>
-                  <option value="month">Mois en cours</option>
-                  <option value="year">Annee en cours</option>
-                  <option value="all">Toutes les periodes</option>
-                  <option value="custom">Personnalisee</option>
-                </select>
-              </label>
-              {expenseReportPeriodPreset === "custom" ? (
-                <>
-                  <label>
-                    <span>Date debut</span>
-                    <input
-                      type="date"
-                      value={expenseReportPeriodStart}
-                      onChange={(event) => setExpenseReportPeriodStart(event.target.value)}
-                    />
-                  </label>
-                  <label>
-                    <span>Date fin</span>
-                    <input
-                      type="date"
-                      value={expenseReportPeriodEnd}
-                      onChange={(event) => setExpenseReportPeriodEnd(event.target.value)}
-                    />
-                  </label>
-                </>
-              ) : null}
-                </>
-              ) : (
+            {historyChoice ? (
+              <div className="sales-trends-toolbar">
                 <HistoryDaySelect {...historyChoice} />
-              )}
-            </div>
+              </div>
+            ) : null}
             <div className="sales-summary compact-summary">
               <div className="sales-indicator warning">
                 <span>Total des depenses</span>
@@ -4250,9 +4218,9 @@ export default function App() {
               <div className="sales-indicator success">
                 <span>Impact sur le vendu</span>
                 <strong>{formatCurrency(
-                    visibleDay === null
-                      ? metrics.netSalesAmount ?? 0
-                      : computeTotals({ sales, cybercafeSales, expenses }, { start: visibleDay, end: visibleDay }).balance
+                    visibleRange
+                      ? computeTotals({ sales, cybercafeSales, expenses }, visibleRange).balance
+                      : metrics.netSalesAmount ?? 0
                   )}</strong>
               </div>
             </div>
@@ -4605,6 +4573,9 @@ export default function App() {
                     Nouvelle vente
                   </button>
                 ) : null}
+                <button className="ghost-btn" type="button" onClick={openReport} disabled={expenseReportBusy}>
+                  {expenseReportBusy ? "Préparation..." : "Générer un rapport"}
+                </button>
               </div>
             </div>
             <div className="sales-summary">
@@ -4813,7 +4784,7 @@ export default function App() {
                 </strong>
               </div>
               <div className="sales-indicator success">
-                <span>{historyChoice ? `Rembourse : ${historyDayLabel(debtToday, historyChoice.daysAgo).toLowerCase()}` : "Deja rembourse (versements)"}</span>
+                <span>{historyChoice ? `Rembourse : ${historyLabel(debtToday, historyChoice.pick).toLowerCase()}` : "Deja rembourse (versements)"}</span>
                 <strong>{formatCurrency(totalRepaid)}</strong>
               </div>
             </div>
@@ -5740,6 +5711,18 @@ export default function App() {
         </Modal>
       ) : null}
 
+      {activeModal === "reportPeriod" ? (
+        <ReportPeriodModal
+          today={debtToday}
+          oldestDay={oldestVisibleDay}
+          initial={visibleRange ?? { start: `${debtToday.slice(0, 7)}-01`, end: debtToday }}
+          shortcuts={reportShortcuts()}
+          busy={expenseReportBusy}
+          onGenerate={(range) => void openExpenseReportModal(range)}
+          onClose={closeModal}
+        />
+      ) : null}
+
       {activeModal === "expenseReport" && expenseReport ? (
         <Modal
           title="Rapport complet des ventes et depenses"
@@ -5989,6 +5972,20 @@ export default function App() {
             </section>
 
             <div className="modal-actions expense-report-actions">
+              {isSuperAdmin ? (
+                <label className="report-whatsapp">
+                  <span>Numéro WhatsApp (ce poste)</span>
+                  <input
+                    type="tel"
+                    value={reportWhatsapp}
+                    placeholder="+243..."
+                    onChange={(event) => updateReportWhatsapp(event.target.value)}
+                  />
+                </label>
+              ) : null}
+              <button className="primary-btn" type="button" onClick={() => void sendReportByWhatsapp()}>
+                Envoyer par WhatsApp
+              </button>
               {repository.isDesktop ? (
               <button className="ghost-btn" type="button" onClick={() => void handleExportExpenseReportPdf()}>
                 Exporter PDF

@@ -65,6 +65,7 @@ async function invoke(channel: string, ...args: unknown[]) {
 
 contextBridge.exposeInMainWorld("desktopApi", {
   isBusy: (): boolean => pendingRequests > 0,
+  openWhatsapp: (number: string | null, message: string): Promise<void> => invoke("whatsapp:open", number, message),
   getPlatform: () => process.platform,
   listProducts: (): Promise<Product[]> => invoke("inventory:list"),
   saveProduct: (draft: ProductDraft): Promise<Product[]> => invoke("inventory:save", draft),

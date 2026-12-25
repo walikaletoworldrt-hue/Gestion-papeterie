@@ -1868,7 +1868,8 @@ h2 {
   position: sticky;
   bottom: 0;
   padding-top: 0.85rem;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.08), #ffffff 36%);
+  border-top: 1px solid #e4ebf4;
+  background: #ffffff;
 }
 
 .confirm-text {
@@ -3880,4 +3881,43 @@ button.status-chip {
   .idle-warning {
     display: none;
   }
+}
+
+.report-period,
+.report-period-dates label {
+  display: grid;
+  gap: 0.4rem;
+}
+
+.report-period {
+  gap: 1.1rem;
+}
+
+.report-period-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.report-period-shortcuts .active {
+  border-color: #1673dc;
+  color: #1673dc;
+}
+
+.report-period-dates {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  gap: 1rem;
+}
+
+.expense-report-actions {
+  flex-wrap: wrap;
+  align-items: end;
+}
+
+.report-whatsapp {
+  display: grid;
+  gap: 0.3rem;
+  margin-right: auto;
+  font-size: 0.85rem;
 }

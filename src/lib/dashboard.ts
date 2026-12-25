@@ -87,7 +87,7 @@ function roundAmount(value: number) {
   return Math.round(value * 100) / 100;
 }
 
-function isIn(day: string | null, range: DayRange): day is string {
+export function isDayInRange(day: string | null, range: DayRange): day is string {
   return day !== null && day >= range.start && day <= range.end;
 }
 
@@ -96,9 +96,9 @@ export function saleDay(sale: SaleRecord) {
 }
 
 export function computeTotals(data: DashboardData, range: DayRange): DashboardTotals {
-  const sales = data.sales.filter((sale) => isIn(saleDay(sale), range));
-  const cybercafe = data.cybercafeSales.filter((sale) => isIn(toDay(sale.date), range));
-  const expenses = data.expenses.filter((expense) => isIn(toDay(expense.date), range));
+  const sales = data.sales.filter((sale) => isDayInRange(saleDay(sale), range));
+  const cybercafe = data.cybercafeSales.filter((sale) => isDayInRange(toDay(sale.date), range));
+  const expenses = data.expenses.filter((expense) => isDayInRange(toDay(expense.date), range));
   const sum = (rows: Array<{ amount: number }>) => rows.reduce((total, row) => total + Number(row.amount), 0);
   const cybercafeAmount = roundAmount(sum(cybercafe));
   const salesAmount = roundAmount(sum(sales) + cybercafeAmount);
@@ -153,7 +153,7 @@ export function buildSalesBars(data: DashboardData, range: DayRange): { grouping
   }
 
   const add = (day: string | null, amount: number) => {
-    if (!isIn(day, range)) return;
+    if (!isDayInRange(day, range)) return;
     const bar = bars.get(startOf(day));
     if (!bar) return;
     bar.amount = roundAmount(bar.amount + Number(amount));
@@ -176,7 +176,7 @@ export function niceMaximum(value: number) {
 export function topArticles(sales: SaleRecord[], range: DayRange, limit = 5) {
   const totals = new Map<string, number>();
   sales
-    .filter((sale) => isIn(saleDay(sale), range))
+    .filter((sale) => isDayInRange(saleDay(sale), range))
     .forEach((sale) => (sale.lines ?? []).forEach((line) => totals.set(line.name, (totals.get(line.name) ?? 0) + Number(line.amount))));
   return [...totals.entries()]
     .map(([name, amount]) => ({ name, amount: roundAmount(amount) }))
