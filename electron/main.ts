@@ -284,6 +284,11 @@ function registerIpc() {
   );
   ipcMain.handle("users:get-sync-credentials", () => database.getCurrentSyncCredentials());
   ipcMain.handle("users:restore-session", (_event, userId: number) => database.restoreUserSession(userId));
+  ipcMain.handle("app:close", () => {
+    database.logoutUser();
+    // After the answer is sent back to the window.
+    setImmediate(() => app.quit());
+  });
   ipcMain.handle("users:logout", () => {
     database.logoutUser();
   });

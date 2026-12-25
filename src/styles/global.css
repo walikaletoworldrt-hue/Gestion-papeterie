@@ -3834,3 +3834,50 @@ button.status-chip {
   flex-wrap: wrap;
   gap: 0.6rem;
 }
+
+.history-day {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.history-day select {
+  width: auto;
+  min-width: 10rem;
+}
+
+.idle-warning {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: grid;
+  place-items: center;
+  padding: 1.5rem;
+  background: rgba(17, 24, 39, 0.55);
+}
+
+.idle-warning > div {
+  width: min(420px, 100%);
+  padding: 1.75rem;
+  border-radius: 1.1rem;
+  background: #ffffff;
+  text-align: center;
+}
+
+.idle-warning h2 {
+  margin: 0 0 0.75rem;
+}
+
+.idle-warning p {
+  margin: 0 0 0.6rem;
+}
+
+.idle-warning .primary-btn {
+  margin-top: 0.75rem;
+}
+
+@media print {
+  .idle-warning {
+    display: none;
+  }
+}

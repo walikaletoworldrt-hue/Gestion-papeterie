@@ -2,11 +2,16 @@ import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
 import { EmptyState, Modal } from "./components/ui";
 import { ClientDocumentsPanel } from "./components/ClientDocumentsPanel";
 import { DashboardTab } from "./components/DashboardTab";
+import { HistoryDaySelect } from "./components/HistoryDaySelect";
+import { IdleGuard } from "./components/IdleGuard";
 import { Icon } from "./components/icons";
 import { DocumentMarksPanel } from "./components/DocumentMarksPanel";
 import { PurchaseOrdersTab } from "./components/PurchaseOrdersTab";
 import { ProformasTab } from "./components/ProformasTab";
+import { computeTotals, saleDay, toDay } from "./lib/dashboard";
 import { NO_DOCUMENT_MARKS } from "./lib/document-marks";
+import { canSeeAllHistory, HISTORY_DAY_LABELS, historyDayToDate, rowsOfDay, type HistoryDay } from "./lib/history-access";
+import { isSessionStale, saveLastActivity } from "./lib/idle";
 import { normalizeRate, readSavedRate, saveRate } from "./lib/currency";
 import { canPriceAndDeleteProformas } from "./lib/proformas";
 import type { ClientDocumentProfile, DocumentCurrency, DocumentMarks, Proforma } from "./types";
@@ -1006,16 +1011,18 @@ function buildNextSupplyLotNumber(history: SupplyHistoryItem[]) {
 }
 
 const sessionStorageKey = "walikale-active-user-id";
+// Read before the Supabase client removes it from the address.
+const openedFromRecoveryLink = typeof window !== "undefined" && /type=recovery|[?&]code=/.test(window.location.href);
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>("replenishments");
   const [products, setProducts] = useState<Product[]>([]);
   const [services, setServices] = useState<Service[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
-  const [expenses, setExpenses] = useState<ExpenseItem[]>([]);
+  const [allExpenses, setExpenses] = useState<ExpenseItem[]>([]);
   const [users, setUsers] = useState<AppUser[]>([]);
-  const [sales, setSales] = useState<SaleRecord[]>([]);
-  const [debtPayments, setDebtPayments] = useState<DebtPayment[]>([]);
+  const [allSales, setSales] = useState<SaleRecord[]>([]);
+  const [allDebtPayments, setDebtPayments] = useState<DebtPayment[]>([]);
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
   const [proformas, setProformas] = useState<Proforma[]>([]);
   const [clientProfiles, setClientProfiles] = useState<ClientDocumentProfile[]>([]);
@@ -1029,8 +1036,9 @@ export default function App() {
   const [debtPaymentError, setDebtPaymentError] = useState("");
   const [debtFilter, setDebtFilter] = useState<"open" | "overdue" | "paid" | "all">("open");
   const [debtSearch, setDebtSearch] = useState("");
-  const [cybercafeSales, setCybercafeSales] = useState<CybercafeSale[]>([]);
-  const [mikhmonSales, setMikhmonSales] = useState<MikhmonSale[]>([]);
+  const [allCybercafeSales, setCybercafeSales] = useState<CybercafeSale[]>([]);
+  const [allMikhmonSales, setMikhmonSales] = useState<MikhmonSale[]>([]);
+  const [historyDay, setHistoryDay] = useState<HistoryDay>("today");
   const [currentStock, setCurrentStock] = useState<StockRow[]>([]);
   const [invoiceSeriesInfo, setInvoiceSeriesInfo] = useState<InvoiceSeriesInfo | null>(null);
   const [deviceCodeDraft, setDeviceCodeDraft] = useState("");
@@ -1163,11 +1171,20 @@ export default function App() {
   const canSellCredit = canSellOnCredit(currentUser?.role);
   const isCreditSaleDraft = saleDraft.paymentMethod === CREDIT_PAYMENT_METHOD;
   const debtToday = toLocalDay();
-  const repaidBySale = debtPayments.reduce((map, payment) => {
+  // Everyone but the super administrator sees one day at a time, on every screen.
+  // Use the "all..." lists only for client debts, which stay visible until they are paid.
+  const seesAllHistory = canSeeAllHistory(currentUser?.role);
+  const visibleDay = seesAllHistory ? null : historyDayToDate(historyDay, debtToday);
+  const sales = rowsOfDay(allSales, saleDay, visibleDay);
+  const cybercafeSales = rowsOfDay(allCybercafeSales, (sale) => toDay(sale.date), visibleDay);
+  const mikhmonSales = rowsOfDay(allMikhmonSales, (ticket) => toDay(ticket.date), visibleDay);
+  const expenses = rowsOfDay(allExpenses, (expense) => toDay(expense.date), visibleDay);
+  const debtPayments = rowsOfDay(allDebtPayments, (payment) => toDay(payment.paidOn), visibleDay);
+  const repaidBySale = allDebtPayments.reduce((map, payment) => {
     map.set(payment.saleId, (map.get(payment.saleId) ?? 0) + payment.amount);
     return map;
   }, new Map<number, number>());
-  const creditSales = sales.filter((sale) => sale.isCredit);
+  const creditSales = allSales.filter((sale) => sale.isCredit && (visibleDay === null || sale.balanceDue > 0 || saleDay(sale) === visibleDay));
   const openDebts = creditSales.filter((sale) => sale.balanceDue > 0);
   const overdueDebts = openDebts.filter((sale) => isDebtOverdue(sale.balanceDue, sale.dueDate, debtToday));
   const totalOpenDebt = roundMoney(openDebts.reduce((sum, sale) => sum + sale.balanceDue, 0));
@@ -1189,7 +1206,7 @@ export default function App() {
       const rightOverdue = isDebtOverdue(right.balanceDue, right.dueDate, debtToday) ? 0 : 1;
       return leftOverdue - rightOverdue || String(left.dueDate ?? "").localeCompare(String(right.dueDate ?? "")) || right.id - left.id;
     });
-  const debtPaymentSale = debtPaymentDraft ? sales.find((sale) => sale.id === debtPaymentDraft.saleId) ?? null : null;
+  const debtPaymentSale = debtPaymentDraft ? allSales.find((sale) => sale.id === debtPaymentDraft.saleId) ?? null : null;
 
   function renderDebtStatus(sale: { isCredit: boolean; balanceDue: number; dueDate: string | null }) {
     if (!sale.isCredit) {
@@ -1517,6 +1534,13 @@ export default function App() {
       return;
     }
 
+    // Web page reopened after more than 2 minutes: the password is asked again.
+    if (!currentUser && !openedFromRecoveryLink && isSessionStale()) {
+      window.sessionStorage.removeItem(sessionStorageKey);
+      void repository.logoutUser({ thisDeviceOnly: true }).catch(() => undefined);
+      return;
+    }
+
     let cancelled = false;
 
     void repository.restoreUserSession(savedUserId ? Number(savedUserId) : 0).then((restoredUser) => {
@@ -1623,6 +1647,8 @@ export default function App() {
         return;
       }
 
+      saveLastActivity();
+      setHistoryDay("today");
       await loadData();
       setCurrentUser(authenticatedUser);
       window.sessionStorage.setItem(sessionStorageKey, String(authenticatedUser.id));
@@ -1703,6 +1729,22 @@ export default function App() {
     setLoginIdentifier("");
     setLoginPassword("");
     showToast("info", "Vous avez ete deconnecte.");
+  }
+
+  async function handleIdleExpiry() {
+    if (window.desktopApi) {
+      await window.desktopApi.closeApp();
+      return;
+    }
+    // Without Internet the server cannot be told, but the screen must be locked all the same.
+    await repository.logoutUser({ thisDeviceOnly: true }).catch(() => undefined);
+    window.sessionStorage.removeItem(sessionStorageKey);
+    setCurrentUser(null);
+    setActiveModal(null);
+    setConfirmState(null);
+    setLoginIdentifier("");
+    setLoginPassword("");
+    setLoginError("Vous avez été déconnecté après 2 minutes sans activité.");
   }
 
   function handleProductSort(key: ProductSortKey) {
@@ -1848,7 +1890,9 @@ export default function App() {
       showToast("error", "Saisissez l'adresse e-mail du responsable.");
       return;
     }
-    const period = cybercafeReportStart || cybercafeReportEnd
+    const period = visibleDay !== null
+      ? `du ${formatDateOnly(visibleDay)}`
+      : cybercafeReportStart || cybercafeReportEnd
       ? `du ${cybercafeReportStart ? formatDateOnly(cybercafeReportStart) : "debut"} au ${cybercafeReportEnd ? formatDateOnly(cybercafeReportEnd) : "aujourd'hui"}`
       : "pour tout l'historique";
     const body = [
@@ -1931,7 +1975,10 @@ export default function App() {
       let reportRangeStart = startOfMonth(reportToday);
       let reportRangeEnd = endOfDay(reportToday);
 
-      if (expenseReportPeriodPreset === "today") {
+      if (visibleDay !== null) {
+        reportRangeStart = startOfDay(parseSaleDate(visibleDay) ?? reportToday);
+        reportRangeEnd = endOfDay(reportRangeStart);
+      } else if (expenseReportPeriodPreset === "today") {
         reportRangeStart = reportToday;
         reportRangeEnd = endOfDay(reportToday);
       } else if (expenseReportPeriodPreset === "30d") {
@@ -1980,7 +2027,9 @@ export default function App() {
         return normalized.getTime() >= reportRangeStart.getTime() && normalized.getTime() <= reportRangeEnd.getTime();
       });
       const periodLabel =
-        expenseReportPeriodPreset === "today"
+        visibleDay !== null
+          ? `${HISTORY_DAY_LABELS[historyDay]} (${formatDateOnly(visibleDay)})`
+          : expenseReportPeriodPreset === "today"
           ? "Aujourd'hui"
           : expenseReportPeriodPreset === "30d"
             ? "30 derniers jours"
@@ -2862,8 +2911,8 @@ export default function App() {
   const allReplenishmentProducts = products.filter((item) => replenishedProductNames.has(normalizeText(item.name)));
   const replenishmentProducts = filteredProducts.filter((item) => replenishedProductNames.has(normalizeText(item.name)));
 
-  const cybercafeReportRangeStart = parseSaleDate(cybercafeReportStart);
-  const cybercafeReportRangeEnd = parseSaleDate(cybercafeReportEnd);
+  const cybercafeReportRangeStart = parseSaleDate(visibleDay ?? cybercafeReportStart);
+  const cybercafeReportRangeEnd = parseSaleDate(visibleDay ?? cybercafeReportEnd);
   const filteredCybercafeSales = cybercafeSales.filter((sale) => {
     const date = parseSaleDate(sale.date);
     if (!date) return false;
@@ -2949,7 +2998,10 @@ export default function App() {
   let salesPeriodRangeStart: Date | null = null;
   let salesPeriodRangeEnd: Date | null = null;
 
-  if (salesPeriodPreset === "today") {
+  if (visibleDay !== null) {
+    salesPeriodRangeStart = startOfDay(parseSaleDate(visibleDay) ?? salesPeriodToday);
+    salesPeriodRangeEnd = endOfDay(salesPeriodRangeStart);
+  } else if (salesPeriodPreset === "today") {
     salesPeriodRangeStart = salesPeriodToday;
     salesPeriodRangeEnd = endOfDay(salesPeriodToday);
   } else if (salesPeriodPreset === "7d") {
@@ -3778,6 +3830,11 @@ export default function App() {
 
   return (
     <div className={`app-shell ${activeModal === "expenseReport" ? "printing-expense-report" : ""}`.trim()}>
+      <IdleGuard
+        closesApp={repository.isDesktop}
+        isBusy={() => syncInFlightRef.current || Boolean(window.desktopApi?.isBusy())}
+        onExpire={() => void handleIdleExpiry()}
+      />
       <header className="topbar">
         <div className="topbar-main">
           <div className="brand">
@@ -3877,6 +3934,7 @@ export default function App() {
           <DashboardTab
             userName={currentUser?.fullName ?? ""}
             showFinances={isSuperAdmin || isAdministrator}
+            limitedDay={visibleDay === null ? null : { choice: historyDay, day: visibleDay, onChange: setHistoryDay }}
             loading={loading}
             sales={sales}
             cybercafeSales={cybercafeSales}
@@ -4139,6 +4197,8 @@ export default function App() {
               </div>
             </div>
             <div className="sales-trends-toolbar">
+              {seesAllHistory ? (
+                <>
               <label>
                 <span>Periode du rapport</span>
                 <select
@@ -4173,6 +4233,10 @@ export default function App() {
                   </label>
                 </>
               ) : null}
+                </>
+              ) : (
+                <HistoryDaySelect value={historyDay} onChange={setHistoryDay} />
+              )}
             </div>
             <div className="sales-summary compact-summary">
               <div className="sales-indicator warning">
@@ -4185,7 +4249,11 @@ export default function App() {
               </div>
               <div className="sales-indicator success">
                 <span>Impact sur le vendu</span>
-                <strong>{formatCurrency((metrics.netSalesAmount ?? 0))}</strong>
+                <strong>{formatCurrency(
+                    visibleDay === null
+                      ? metrics.netSalesAmount ?? 0
+                      : computeTotals({ sales, cybercafeSales, expenses }, { start: visibleDay, end: visibleDay }).balance
+                  )}</strong>
               </div>
             </div>
             <div className="section-tools">
@@ -4429,10 +4497,16 @@ export default function App() {
               </div>
             </div>
             <div className="cybercafe-report-tools">
+              {seesAllHistory ? (
+                <>
               <label>Du<input type="date" value={cybercafeReportStart} onChange={(event) => setCybercafeReportStart(event.target.value)} /></label>
               <label>Au<input type="date" value={cybercafeReportEnd} onChange={(event) => setCybercafeReportEnd(event.target.value)} /></label>
               <button className="ghost-btn" type="button" onClick={() => { setCybercafeReportStart(toInputDateValue(startOfMonth(new Date()))); setCybercafeReportEnd(toInputDateValue(new Date())); }}>Mois en cours</button>
               <button className="ghost-btn" type="button" onClick={() => { setCybercafeReportStart(""); setCybercafeReportEnd(""); }}>Tout l'historique</button>
+                </>
+              ) : (
+                <HistoryDaySelect value={historyDay} onChange={setHistoryDay} />
+              )}
               <label className="cybercafe-email-field">E-mail du responsable {isSuperAdmin ? "(modifiable)" : "(lecture seule)"}<input type="email" value={cybercafeReportEmail} onChange={(event) => updateCybercafeReportEmail(event.target.value)} readOnly={!isSuperAdmin} aria-readonly={!isSuperAdmin} /></label>
               <button className="ghost-btn success" type="button" onClick={sendCybercafeReportByEmail}>Envoyer le resume</button>
             </div>
@@ -4581,6 +4655,8 @@ export default function App() {
                 onChange={(event) => setSaleSearch(event.target.value)}
               />
               <div className="stock-filters sales-filters">
+                {seesAllHistory ? (
+                  <>
                 <select value={salesPeriodPreset} onChange={(event) => setSalesPeriodPreset(event.target.value as SalesPeriodPreset)}>
                   <option value="all">Toutes les periodes</option>
                   <option value="today">Aujourd'hui</option>
@@ -4597,6 +4673,10 @@ export default function App() {
                     <input type="date" value={salesPeriodEnd} onChange={(event) => setSalesPeriodEnd(event.target.value)} />
                   </>
                 ) : null}
+                  </>
+                ) : (
+                  <HistoryDaySelect value={historyDay} onChange={setHistoryDay} />
+                )}
               </div>
               <span className="section-count">{salesTabRows.length} resultat(s)</span>
             </div>
@@ -4733,7 +4813,7 @@ export default function App() {
                 </strong>
               </div>
               <div className="sales-indicator success">
-                <span>Deja rembourse (versements)</span>
+                <span>{seesAllHistory ? "Deja rembourse (versements)" : `Rembourse ${historyDay === "today" ? "aujourd'hui" : "hier"}`}</span>
                 <strong>{formatCurrency(totalRepaid)}</strong>
               </div>
             </div>
@@ -4814,6 +4894,7 @@ export default function App() {
 
             <div className="panel-header debt-payments-header">
               <h2>Versements recus</h2>
+              {seesAllHistory ? null : <HistoryDaySelect value={historyDay} onChange={setHistoryDay} />}
             </div>
             {debtPayments.length === 0 ? (
               <EmptyState title="Aucun versement" description="Les remboursements des clients s'afficheront ici." />

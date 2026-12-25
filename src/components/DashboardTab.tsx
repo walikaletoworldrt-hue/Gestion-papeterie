@@ -18,6 +18,8 @@ import {
 import { formatOrderDate, formatPrice } from "../lib/purchase-orders";
 import { toLocalDay } from "../lib/sale-client";
 import type { CybercafeSale, ExpenseItem, Proforma, SaleRecord, StockRow, TabId } from "../types";
+import type { HistoryDay } from "../lib/history-access";
+import { HistoryDaySelect } from "./HistoryDaySelect";
 import { Icon, type IconName } from "./icons";
 import { EmptyState } from "./ui";
 
@@ -25,6 +27,8 @@ type Props = {
   userName: string;
   /** Administrators: expenses, balance and trends. The others see today's sales and what to do. */
   showFinances: boolean;
+  /** Accounts that see one day at a time (the lists hold only that day); null for the super administrator. */
+  limitedDay: { choice: HistoryDay; day: string; onChange: (choice: HistoryDay) => void } | null;
   loading: boolean;
   sales: SaleRecord[];
   cybercafeSales: CybercafeSale[];
@@ -57,6 +61,7 @@ const COMPARED_WITH: Record<DashboardPreset, string> = {
 export function DashboardTab({
   userName,
   showFinances,
+  limitedDay,
   loading,
   sales,
   cybercafeSales,
@@ -76,9 +81,10 @@ export function DashboardTab({
 
   const figures = useMemo(() => {
     const data = { sales, cybercafeSales, expenses };
-    const activePreset: DashboardPreset = showFinances ? preset : "today";
-    const range = resolveRange(activePreset, today, { firstDay: firstActivityDay(data), customStart, customEnd });
-    const before = previousRange(activePreset, range);
+    const range = limitedDay
+      ? { start: limitedDay.day, end: limitedDay.day }
+      : resolveRange(preset, today, { firstDay: firstActivityDay(data), customStart, customEnd });
+    const before = limitedDay ? null : previousRange(preset, range);
     const totals = computeTotals(data, range);
     return {
       range,
@@ -88,7 +94,7 @@ export function DashboardTab({
       articles: topArticles(sales, range),
       latest: latestSales(sales),
     };
-  }, [sales, cybercafeSales, expenses, preset, customStart, customEnd, today, showFinances]);
+  }, [sales, cybercafeSales, expenses, preset, customStart, customEnd, today, limitedDay?.day]);
 
   const { totals, range } = figures;
   const lowStock = currentStock.filter((item) => item.currentStock <= item.alertThreshold);
@@ -144,7 +150,11 @@ export function DashboardTab({
           <h1>Bonjour{userName ? ` ${userName}` : ""}</h1>
           <p>{dateText}</p>
         </div>
-        {showFinances ? (
+        {limitedDay ? (
+          <div className="dash-period">
+            <HistoryDaySelect value={limitedDay.choice} onChange={limitedDay.onChange} />
+          </div>
+        ) : (
           <div className="dash-period">
             <label>
               Période
@@ -169,7 +179,7 @@ export function DashboardTab({
               </>
             ) : null}
           </div>
-        ) : null}
+        )}
       </header>
 
       <section className="dash-kpis" aria-label="Chiffres clés" aria-busy={loading}>
@@ -178,7 +188,7 @@ export function DashboardTab({
             <i className="dash-icon">
               <Icon name="sales" />
             </i>
-            {showFinances ? "Ventes" : "Ventes du jour"}
+            {!limitedDay ? "Ventes" : limitedDay.choice === "today" ? "Ventes du jour" : "Ventes d'hier"}
           </span>
           <strong>{loading ? "..." : formatPrice(totals.salesAmount)}</strong>
           <small>
@@ -262,6 +272,7 @@ export function DashboardTab({
 
       {showFinances ? (
         <>
+          {limitedDay ? null : (
           <section className="dash-card">
             <div className="dash-card-head">
               <h2>Ventes par {figures.chart.grouping}</h2>
@@ -276,6 +287,7 @@ export function DashboardTab({
               <SalesChart bars={figures.chart.bars} grouping={figures.chart.grouping} />
             )}
           </section>
+          )}
 
           <div className="dash-columns">
             <section className="dash-card">
@@ -298,7 +310,7 @@ export function DashboardTab({
               <div className="dash-card-head">
                 <h2>Dernières ventes</h2>
                 <button className="dash-link" type="button" onClick={() => onOpenTab("sales")}>
-                  Toutes les ventes
+                  {limitedDay ? "Voir les ventes" : "Toutes les ventes"}
                 </button>
               </div>
               {sales.length === 0 ? (

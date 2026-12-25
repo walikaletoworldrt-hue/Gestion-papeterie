@@ -5546,7 +5546,8 @@ export const repository = {
     return matchedUser;
   },
 
-  async logoutUser(): Promise<void> {
+  /** `thisDeviceOnly` keeps the same account connected on its other devices. */
+  async logoutUser(options: { thisDeviceOnly?: boolean } = {}): Promise<void> {
     if (window.desktopApi) {
       await window.desktopApi.logoutUser();
       return;
@@ -5554,7 +5555,7 @@ export const repository = {
 
     if (isSupabaseEnabled()) {
       const client = getSupabaseClient();
-      const result = await client.auth.signOut();
+      const result = await client.auth.signOut({ scope: options.thisDeviceOnly ? "local" : "global" });
 
       if (result.error) {
         throw new Error(result.error.message || "Deconnexion impossible.");
