@@ -2,14 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { IDLE_LIMIT_MS, IDLE_WARNING_MS, readLastActivity, saveLastActivity } from "../lib/idle";
 
 type Props = {
-  /** True on the PC, where the window closes; on the web the user is logged out. */
-  closesApp: boolean;
   /** Synchronisation, printing or a "save as" window in progress: never cut in the middle. */
   isBusy: () => boolean;
   onExpire: () => void;
 };
 
-export function IdleGuard({ closesApp, isBusy, onExpire }: Props) {
+export function IdleGuard({ isBusy, onExpire }: Props) {
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
   const callbacks = useRef({ isBusy, onExpire });
   callbacks.current = { isBusy, onExpire };
@@ -26,7 +24,7 @@ export function IdleGuard({ closesApp, isBusy, onExpire }: Props) {
       const now = Date.now();
       last = Math.min(now, Math.max(last, readLastActivity() ?? 0));
       if (callbacks.current.isBusy()) {
-        // The warning always comes before closing, so wait at its threshold.
+        // The warning always comes before the logout, so wait at its threshold.
         last = Math.max(last, now - (IDLE_LIMIT_MS - IDLE_WARNING_MS));
         setSecondsLeft(null);
         return;
@@ -48,7 +46,7 @@ export function IdleGuard({ closesApp, isBusy, onExpire }: Props) {
         pointer = position;
         if (!moved) return;
       }
-      // After a sleep of the computer, the first touch must not cancel the closing.
+      // After a sleep of the computer, the first touch must not cancel the logout.
       check();
       if (expired) return;
       last = Date.now();
@@ -73,11 +71,11 @@ export function IdleGuard({ closesApp, isBusy, onExpire }: Props) {
   if (secondsLeft === null) return null;
 
   return (
-    <div className="idle-warning" role="alertdialog" aria-modal="true" aria-label="Fermeture automatique">
+    <div className="idle-warning" role="alertdialog" aria-modal="true" aria-label="Déconnexion automatique">
       <div>
         <h2>Vous êtes toujours là ?</h2>
         <p>
-          {closesApp ? "L'application va se fermer" : "Vous allez être déconnecté"} dans <b>{secondsLeft} s</b>.
+          Vous allez être déconnecté dans <b>{secondsLeft} s</b>.
         </p>
         <p>Ce qui n'est pas encore enregistré sera perdu.</p>
         <button className="primary-btn" type="button" autoFocus>

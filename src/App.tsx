@@ -2,7 +2,7 @@ import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
 import { EmptyState, Modal } from "./components/ui";
 import { ClientDocumentsPanel } from "./components/ClientDocumentsPanel";
 import { DashboardTab } from "./components/DashboardTab";
-import { HistoryDaySelect } from "./components/HistoryDaySelect";
+import { HistoryDaySelect, type HistoryChoice } from "./components/HistoryDaySelect";
 import { IdleGuard } from "./components/IdleGuard";
 import { Icon } from "./components/icons";
 import { DocumentMarksPanel } from "./components/DocumentMarksPanel";
@@ -10,7 +10,7 @@ import { PurchaseOrdersTab } from "./components/PurchaseOrdersTab";
 import { ProformasTab } from "./components/ProformasTab";
 import { computeTotals, saleDay, toDay } from "./lib/dashboard";
 import { NO_DOCUMENT_MARKS } from "./lib/document-marks";
-import { canSeeAllHistory, HISTORY_DAY_LABELS, historyDayToDate, rowsOfDay, type HistoryDay } from "./lib/history-access";
+import { dayBefore, historyDayLabel, historyDaysAllowed, rowsOfDay } from "./lib/history-access";
 import { isSessionStale, saveLastActivity } from "./lib/idle";
 import { normalizeRate, readSavedRate, saveRate } from "./lib/currency";
 import { canPriceAndDeleteProformas } from "./lib/proformas";
@@ -1038,7 +1038,7 @@ export default function App() {
   const [debtSearch, setDebtSearch] = useState("");
   const [allCybercafeSales, setCybercafeSales] = useState<CybercafeSale[]>([]);
   const [allMikhmonSales, setMikhmonSales] = useState<MikhmonSale[]>([]);
-  const [historyDay, setHistoryDay] = useState<HistoryDay>("today");
+  const [historyDaysAgo, setHistoryDaysAgo] = useState(0);
   const [currentStock, setCurrentStock] = useState<StockRow[]>([]);
   const [invoiceSeriesInfo, setInvoiceSeriesInfo] = useState<InvoiceSeriesInfo | null>(null);
   const [deviceCodeDraft, setDeviceCodeDraft] = useState("");
@@ -1173,8 +1173,12 @@ export default function App() {
   const debtToday = toLocalDay();
   // Everyone but the super administrator sees one day at a time, on every screen.
   // Use the "all..." lists only for client debts, which stay visible until they are paid.
-  const seesAllHistory = canSeeAllHistory(currentUser?.role);
-  const visibleDay = seesAllHistory ? null : historyDayToDate(historyDay, debtToday);
+  const daysAllowed = historyDaysAllowed(currentUser?.role);
+  const historyChoice: HistoryChoice | null =
+    daysAllowed === null
+      ? null
+      : { today: debtToday, daysAgo: Math.min(historyDaysAgo, daysAllowed - 1), daysAllowed, onChange: setHistoryDaysAgo };
+  const visibleDay = historyChoice ? dayBefore(debtToday, historyChoice.daysAgo) : null;
   const sales = rowsOfDay(allSales, saleDay, visibleDay);
   const cybercafeSales = rowsOfDay(allCybercafeSales, (sale) => toDay(sale.date), visibleDay);
   const mikhmonSales = rowsOfDay(allMikhmonSales, (ticket) => toDay(ticket.date), visibleDay);
@@ -1648,7 +1652,7 @@ export default function App() {
       }
 
       saveLastActivity();
-      setHistoryDay("today");
+      setHistoryDaysAgo(0);
       await loadData();
       setCurrentUser(authenticatedUser);
       window.sessionStorage.setItem(sessionStorageKey, String(authenticatedUser.id));
@@ -1732,10 +1736,6 @@ export default function App() {
   }
 
   async function handleIdleExpiry() {
-    if (window.desktopApi) {
-      await window.desktopApi.closeApp();
-      return;
-    }
     // Without Internet the server cannot be told, but the screen must be locked all the same.
     await repository.logoutUser({ thisDeviceOnly: true }).catch(() => undefined);
     window.sessionStorage.removeItem(sessionStorageKey);
@@ -1744,6 +1744,7 @@ export default function App() {
     setConfirmState(null);
     setLoginIdentifier("");
     setLoginPassword("");
+    setSyncSelectionState(null);
     setLoginError("Vous avez été déconnecté après 2 minutes sans activité.");
   }
 
@@ -2027,8 +2028,8 @@ export default function App() {
         return normalized.getTime() >= reportRangeStart.getTime() && normalized.getTime() <= reportRangeEnd.getTime();
       });
       const periodLabel =
-        visibleDay !== null
-          ? `${HISTORY_DAY_LABELS[historyDay]} (${formatDateOnly(visibleDay)})`
+        historyChoice && visibleDay !== null
+          ? `${historyDayLabel(debtToday, historyChoice.daysAgo)} (${formatDateOnly(visibleDay)})`
           : expenseReportPeriodPreset === "today"
           ? "Aujourd'hui"
           : expenseReportPeriodPreset === "30d"
@@ -3831,7 +3832,6 @@ export default function App() {
   return (
     <div className={`app-shell ${activeModal === "expenseReport" ? "printing-expense-report" : ""}`.trim()}>
       <IdleGuard
-        closesApp={repository.isDesktop}
         isBusy={() => syncInFlightRef.current || Boolean(window.desktopApi?.isBusy())}
         onExpire={() => void handleIdleExpiry()}
       />
@@ -3934,7 +3934,7 @@ export default function App() {
           <DashboardTab
             userName={currentUser?.fullName ?? ""}
             showFinances={isSuperAdmin || isAdministrator}
-            limitedDay={visibleDay === null ? null : { choice: historyDay, day: visibleDay, onChange: setHistoryDay }}
+            historyChoice={historyChoice}
             loading={loading}
             sales={sales}
             cybercafeSales={cybercafeSales}
@@ -4197,7 +4197,7 @@ export default function App() {
               </div>
             </div>
             <div className="sales-trends-toolbar">
-              {seesAllHistory ? (
+              {!historyChoice ? (
                 <>
               <label>
                 <span>Periode du rapport</span>
@@ -4235,7 +4235,7 @@ export default function App() {
               ) : null}
                 </>
               ) : (
-                <HistoryDaySelect value={historyDay} onChange={setHistoryDay} />
+                <HistoryDaySelect {...historyChoice} />
               )}
             </div>
             <div className="sales-summary compact-summary">
@@ -4497,7 +4497,7 @@ export default function App() {
               </div>
             </div>
             <div className="cybercafe-report-tools">
-              {seesAllHistory ? (
+              {!historyChoice ? (
                 <>
               <label>Du<input type="date" value={cybercafeReportStart} onChange={(event) => setCybercafeReportStart(event.target.value)} /></label>
               <label>Au<input type="date" value={cybercafeReportEnd} onChange={(event) => setCybercafeReportEnd(event.target.value)} /></label>
@@ -4505,7 +4505,7 @@ export default function App() {
               <button className="ghost-btn" type="button" onClick={() => { setCybercafeReportStart(""); setCybercafeReportEnd(""); }}>Tout l'historique</button>
                 </>
               ) : (
-                <HistoryDaySelect value={historyDay} onChange={setHistoryDay} />
+                <HistoryDaySelect {...historyChoice} />
               )}
               <label className="cybercafe-email-field">E-mail du responsable {isSuperAdmin ? "(modifiable)" : "(lecture seule)"}<input type="email" value={cybercafeReportEmail} onChange={(event) => updateCybercafeReportEmail(event.target.value)} readOnly={!isSuperAdmin} aria-readonly={!isSuperAdmin} /></label>
               <button className="ghost-btn success" type="button" onClick={sendCybercafeReportByEmail}>Envoyer le resume</button>
@@ -4655,7 +4655,7 @@ export default function App() {
                 onChange={(event) => setSaleSearch(event.target.value)}
               />
               <div className="stock-filters sales-filters">
-                {seesAllHistory ? (
+                {!historyChoice ? (
                   <>
                 <select value={salesPeriodPreset} onChange={(event) => setSalesPeriodPreset(event.target.value as SalesPeriodPreset)}>
                   <option value="all">Toutes les periodes</option>
@@ -4675,7 +4675,7 @@ export default function App() {
                 ) : null}
                   </>
                 ) : (
-                  <HistoryDaySelect value={historyDay} onChange={setHistoryDay} />
+                  <HistoryDaySelect {...historyChoice} />
                 )}
               </div>
               <span className="section-count">{salesTabRows.length} resultat(s)</span>
@@ -4813,7 +4813,7 @@ export default function App() {
                 </strong>
               </div>
               <div className="sales-indicator success">
-                <span>{seesAllHistory ? "Deja rembourse (versements)" : `Rembourse ${historyDay === "today" ? "aujourd'hui" : "hier"}`}</span>
+                <span>{historyChoice ? `Rembourse : ${historyDayLabel(debtToday, historyChoice.daysAgo).toLowerCase()}` : "Deja rembourse (versements)"}</span>
                 <strong>{formatCurrency(totalRepaid)}</strong>
               </div>
             </div>
@@ -4894,7 +4894,7 @@ export default function App() {
 
             <div className="panel-header debt-payments-header">
               <h2>Versements recus</h2>
-              {seesAllHistory ? null : <HistoryDaySelect value={historyDay} onChange={setHistoryDay} />}
+              {historyChoice ? <HistoryDaySelect {...historyChoice} /> : null}
             </div>
             {debtPayments.length === 0 ? (
               <EmptyState title="Aucun versement" description="Les remboursements des clients s'afficheront ici." />

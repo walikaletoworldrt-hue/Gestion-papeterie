@@ -1,13 +1,22 @@
-import { HISTORY_DAY_LABELS, type HistoryDay } from "../lib/history-access";
+import { historyDayLabel } from "../lib/history-access";
 
-export function HistoryDaySelect({ value, onChange }: { value: HistoryDay; onChange: (day: HistoryDay) => void }) {
+export type HistoryChoice = {
+  today: string;
+  /** Day shown: 0 is today, 1 is yesterday... */
+  daysAgo: number;
+  /** Number of days that can be chosen, today included. */
+  daysAllowed: number;
+  onChange: (daysAgo: number) => void;
+};
+
+export function HistoryDaySelect({ today, daysAgo, daysAllowed, onChange }: HistoryChoice) {
   return (
     <label className="history-day">
       <span>Journée</span>
-      <select value={value} onChange={(event) => onChange(event.target.value as HistoryDay)}>
-        {(Object.keys(HISTORY_DAY_LABELS) as HistoryDay[]).map((day) => (
-          <option key={day} value={day}>
-            {HISTORY_DAY_LABELS[day]}
+      <select value={daysAgo} onChange={(event) => onChange(Number(event.target.value))}>
+        {Array.from({ length: daysAllowed }, (_, index) => (
+          <option key={index} value={index}>
+            {historyDayLabel(today, index)}
           </option>
         ))}
       </select>

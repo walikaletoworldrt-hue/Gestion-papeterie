@@ -1,4 +1,4 @@
-/** Automatic closing when nobody touches the application. */
+/** Automatic logout when nobody touches the application. */
 export const IDLE_LIMIT_MS = 2 * 60_000;
 export const IDLE_WARNING_MS = 20_000;
 

@@ -665,7 +665,6 @@ export type DocumentMarks = Record<DocumentMarkKind, string | null>;
 export type DesktopApi = {
   /** True while a request runs (saving, printing, "save as" window). */
   isBusy: () => boolean;
-  closeApp: () => Promise<void>;
   listProformas: () => Promise<Proforma[]>;
   setSaleInvoiceCurrency: (saleId: number, currency: DocumentCurrency, rate: number | null) => Promise<SaleDetail | null>;
   listClientDocumentProfiles: () => Promise<ClientDocumentProfile[]>;

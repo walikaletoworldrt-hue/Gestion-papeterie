@@ -18,8 +18,8 @@ import {
 import { formatOrderDate, formatPrice } from "../lib/purchase-orders";
 import { toLocalDay } from "../lib/sale-client";
 import type { CybercafeSale, ExpenseItem, Proforma, SaleRecord, StockRow, TabId } from "../types";
-import type { HistoryDay } from "../lib/history-access";
-import { HistoryDaySelect } from "./HistoryDaySelect";
+import { dayBefore, historyDayLabel } from "../lib/history-access";
+import { HistoryDaySelect, type HistoryChoice } from "./HistoryDaySelect";
 import { Icon, type IconName } from "./icons";
 import { EmptyState } from "./ui";
 
@@ -28,7 +28,7 @@ type Props = {
   /** Administrators: expenses, balance and trends. The others see today's sales and what to do. */
   showFinances: boolean;
   /** Accounts that see one day at a time (the lists hold only that day); null for the super administrator. */
-  limitedDay: { choice: HistoryDay; day: string; onChange: (choice: HistoryDay) => void } | null;
+  historyChoice: HistoryChoice | null;
   loading: boolean;
   sales: SaleRecord[];
   cybercafeSales: CybercafeSale[];
@@ -61,7 +61,7 @@ const COMPARED_WITH: Record<DashboardPreset, string> = {
 export function DashboardTab({
   userName,
   showFinances,
-  limitedDay,
+  historyChoice,
   loading,
   sales,
   cybercafeSales,
@@ -79,10 +79,12 @@ export function DashboardTab({
   const [customStart, setCustomStart] = useState(() => `${today.slice(0, 7)}-01`);
   const [customEnd, setCustomEnd] = useState(today);
 
+  const limitedDay = historyChoice ? dayBefore(historyChoice.today, historyChoice.daysAgo) : null;
+
   const figures = useMemo(() => {
     const data = { sales, cybercafeSales, expenses };
     const range = limitedDay
-      ? { start: limitedDay.day, end: limitedDay.day }
+      ? { start: limitedDay, end: limitedDay }
       : resolveRange(preset, today, { firstDay: firstActivityDay(data), customStart, customEnd });
     const before = limitedDay ? null : previousRange(preset, range);
     const totals = computeTotals(data, range);
@@ -94,7 +96,7 @@ export function DashboardTab({
       articles: topArticles(sales, range),
       latest: latestSales(sales),
     };
-  }, [sales, cybercafeSales, expenses, preset, customStart, customEnd, today, limitedDay?.day]);
+  }, [sales, cybercafeSales, expenses, preset, customStart, customEnd, today, limitedDay]);
 
   const { totals, range } = figures;
   const lowStock = currentStock.filter((item) => item.currentStock <= item.alertThreshold);
@@ -150,9 +152,9 @@ export function DashboardTab({
           <h1>Bonjour{userName ? ` ${userName}` : ""}</h1>
           <p>{dateText}</p>
         </div>
-        {limitedDay ? (
+        {historyChoice ? (
           <div className="dash-period">
-            <HistoryDaySelect value={limitedDay.choice} onChange={limitedDay.onChange} />
+            <HistoryDaySelect {...historyChoice} />
           </div>
         ) : (
           <div className="dash-period">
@@ -188,7 +190,13 @@ export function DashboardTab({
             <i className="dash-icon">
               <Icon name="sales" />
             </i>
-            {!limitedDay ? "Ventes" : limitedDay.choice === "today" ? "Ventes du jour" : "Ventes d'hier"}
+            {!historyChoice
+              ? "Ventes"
+              : historyChoice.daysAgo === 0
+                ? "Ventes du jour"
+                : historyChoice.daysAgo === 1
+                  ? "Ventes d'hier"
+                  : `Ventes du ${historyDayLabel(historyChoice.today, historyChoice.daysAgo)}`}
           </span>
           <strong>{loading ? "..." : formatPrice(totals.salesAmount)}</strong>
           <small>

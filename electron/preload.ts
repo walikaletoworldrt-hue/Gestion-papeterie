@@ -52,7 +52,7 @@ import type {
   UserRole,
 } from "../src/types";
 
-// Requests still running, including the "save as" and print windows: the app must not close during them.
+// Requests still running, including the "save as" and print windows: no automatic logout during them.
 let pendingRequests = 0;
 async function invoke(channel: string, ...args: unknown[]) {
   pendingRequests += 1;
@@ -65,7 +65,6 @@ async function invoke(channel: string, ...args: unknown[]) {
 
 contextBridge.exposeInMainWorld("desktopApi", {
   isBusy: (): boolean => pendingRequests > 0,
-  closeApp: (): Promise<void> => ipcRenderer.invoke("app:close"),
   getPlatform: () => process.platform,
   listProducts: (): Promise<Product[]> => invoke("inventory:list"),
   saveProduct: (draft: ProductDraft): Promise<Product[]> => invoke("inventory:save", draft),
