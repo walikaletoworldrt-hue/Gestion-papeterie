@@ -47,6 +47,7 @@ import {
   DEFAULT_COMPANY_INFO,
   normalizeClientDocumentProfile,
 } from "./company";
+import { validateSaleCancellation } from "./sale-cancel";
 import { displayAuditPlatform, isNetworkErrorMessage, isOfflineAuditPlatform } from "./audit-source";
 import {
   assertOrderAcceptsQuote,
@@ -72,6 +73,7 @@ import {
 import type {
   DebtPayment,
   DebtPaymentDraft,
+  SaleCancellation,
   ClientDocumentProfile,
   ClientDocumentProfileDraft,
   CompanyInfo,
@@ -518,19 +520,40 @@ type SupabaseDebtPaymentRow = {
 const SUPABASE_SALE_COLUMNS = "id, reference, sold_at, total_amount, payment_method, client_id, amount_paid, due_date, client:clients(name, phone), invoice_currency, invoice_rate";
 
 /** Credit part of a cloud sale: paid so far, still owed, status. */
-function mapSupabaseSaleCredit(row: SupabaseSaleRow, repaid: number) {
+function mapSupabaseSaleCredit(row: SupabaseSaleRow, repaid: number, cancellation: SaleCancellation | null) {
   const isCredit = isCreditPaymentMethod(row.payment_method);
   const total = Number(row.total_amount);
-  const balanceDue = isCredit ? computeBalanceDue(total, Number(row.amount_paid ?? 0), repaid) : 0;
+  const unpaid = isCredit ? computeBalanceDue(total, Number(row.amount_paid ?? 0), repaid) : 0;
+  const balanceDue = cancellation ? 0 : unpaid;
   return {
     isCredit,
-    amountPaid: roundMoney(total - balanceDue),
+    cancellation,
+    amountPaid: roundMoney(total - unpaid),
     balanceDue,
     dueDate: isCredit ? row.due_date ?? null : null,
     clientPhone: relationFirst(row.client)?.phone ?? "",
     soldOn: toLocalDay(new Date(row.sold_at)),
     status: (balanceDue > 0 ? "En attente" : "Payee") as "Payee" | "En attente",
   };
+}
+
+/** Cancelled sales by sale id. Before the migration, no sale can be cancelled: the list is empty. */
+async function listSupabaseCancellations(saleId?: number): Promise<Map<number, SaleCancellation>> {
+  const client = getSupabaseClient();
+  const result = await fetchAllRows<{ sale_id: number; reason: string; cancelled_at: string; cancelled_by: string }>((from, to) => {
+    let query = client.from("sale_cancellations").select("sale_id, reason, cancelled_at, cancelled_by");
+    if (saleId !== undefined) query = query.eq("sale_id", saleId);
+    return query.order("id", { ascending: false }).range(from, to);
+  });
+  if (result.error && /does not exist|schema cache|could not find/i.test(result.error.message ?? "")) {
+    return new Map();
+  }
+  return new Map(
+    (ensureData(result.data, result.error) as Array<{ sale_id: number; reason: string; cancelled_at: string; cancelled_by: string }>).map((row) => [
+      row.sale_id,
+      { reason: row.reason, date: formatFrenchDateTime(row.cancelled_at), userName: row.cancelled_by },
+    ])
+  );
 }
 
 function mapSupabaseDebtPayment(row: SupabaseDebtPaymentRow): DebtPayment {
@@ -1327,7 +1350,7 @@ function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "rec
             ${companyInfoHtml(info, { style: "plain", fields: ["rccm", "idNat"] })}
           </div>
           <div class="receipt-block">
-            <div><span>Ticket</span><strong>${escapeHtml(sale.reference)}</strong></div>
+            <div><span>${sale.cancellation ? "TICKET ANNULÉ" : "Ticket"}</span><strong>${escapeHtml(sale.reference)}</strong></div>
             <div><span>Date</span><strong>${escapeHtml(sale.date)}</strong></div>
             <div><span>Client</span><strong>${escapeHtml(sale.clientName)}</strong></div>
             <div><span>Paiement</span><strong>${escapeHtml(paymentMethodLabel(sale.paymentMethod))}</strong></div>
@@ -1353,7 +1376,7 @@ function buildBrowserSaleDocumentHtml(sale: SaleDetail, format: "invoice" | "rec
               </div>
             </div>
             <div class="invoice-title">
-              <h2>FACTURE</h2>
+              <h2>${sale.cancellation ? "FACTURE ANNULÉE" : "FACTURE"}</h2>
               <p>Reference : ${escapeHtml(sale.reference)}</p>
               <p>Date : ${escapeHtml(sale.date)}</p>
             </div>
@@ -1882,7 +1905,7 @@ const syncBucketDefinitions: Record<string, { label: string; tables: string[] }>
   expenses: { label: "Depenses", tables: ["expenses"] },
   initial_stocks: { label: "Stock initial", tables: ["initial_stocks"] },
   replenishments: { label: "Reapprovisionnements", tables: ["replenishments"] },
-  sales: { label: "Ventes et mouvements", tables: ["sales", "sale_items", "sale_service_items", "stock_movements"] },
+  sales: { label: "Ventes et mouvements", tables: ["sales", "sale_items", "sale_service_items", "sale_cancellations", "stock_movements"] },
   debts: { label: "Dettes", tables: ["debt_payments"] },
   purchase_orders: { label: "Commandes", tables: ["purchase_orders", "purchase_order_items", "purchase_order_files"] },
   document_marks: { label: "Signature et cachet", tables: ["document_marks"] },
@@ -3547,7 +3570,7 @@ export const repository = {
       const salesResult = await fetchAllRows<SupabaseSaleRow>((from, to) =>
         client.from("sales").select(SUPABASE_SALE_COLUMNS).order("id", { ascending: false }).range(from, to)
       );
-      const [itemsResult, serviceItemsResult, payments] = await Promise.all([
+      const [itemsResult, serviceItemsResult, payments, cancellations] = await Promise.all([
         fetchAllRows((from, to) =>
           client
             .from("sale_items")
@@ -3559,6 +3582,7 @@ export const repository = {
           client.from("sale_service_items").select("sale_id, quantity, line_total, service:services(name)").order("id", { ascending: true }).range(from, to)
         ),
         listSupabaseDebtPayments(),
+        listSupabaseCancellations(),
       ]);
       const repaidBySale = sumRepaymentsBySale(payments);
 
@@ -3609,7 +3633,7 @@ export const repository = {
         itemsCount: linesBySale.get(row.id)?.length ?? 0,
         itemsSummary: summarizeSaleLines(linesBySale.get(row.id) ?? []),
         lines: (linesBySale.get(row.id) ?? []).map((line) => ({ name: line.productName, amount: line.lineTotal })),
-        ...mapSupabaseSaleCredit(row, repaidBySale.get(row.id) ?? 0),
+        ...mapSupabaseSaleCredit(row, repaidBySale.get(row.id) ?? 0, cancellations.get(row.id) ?? null),
       }));
     }
 
@@ -3647,6 +3671,7 @@ export const repository = {
       const items = ensureData(itemsResult.data, itemsResult.error) as SupabaseSaleItemRow[];
       const serviceItems = ensureData(serviceItemsResult.data, serviceItemsResult.error) as SupabaseSaleServiceItemRow[];
       const payments = isCreditPaymentMethod(sale.payment_method) ? await listSupabaseDebtPayments(sale.id) : [];
+      const cancellation = (await listSupabaseCancellations(sale.id)).get(sale.id) ?? null;
 
       return {
         id: sale.id,
@@ -3657,7 +3682,7 @@ export const repository = {
         paymentMethod: sale.payment_method,
         invoiceCurrency: sale.invoice_currency === "USD" ? "USD" : "CDF",
         invoiceRate: Number(sale.invoice_rate) > 0 ? Number(sale.invoice_rate) : null,
-        ...mapSupabaseSaleCredit(sale, payments.reduce((sum, payment) => sum + payment.amount, 0)),
+        ...mapSupabaseSaleCredit(sale, payments.reduce((sum, payment) => sum + payment.amount, 0), cancellation),
         payments: payments.reverse(),
         items: [
           ...items.map((item) => ({
@@ -4444,6 +4469,41 @@ export const repository = {
     return sales;
   },
 
+  /** The sale stays in the list, its articles go back in stock and it counts in no total. */
+  async cancelSale(saleId: number, reason: string): Promise<SaleDetail | null> {
+    if (window.desktopApi) {
+      return window.desktopApi.cancelSale(saleId, reason);
+    }
+    if (!isSupabaseEnabled()) {
+      throw new Error("L'annulation n'est pas disponible en mode demonstration.");
+    }
+    const profile = await getSupabaseSessionProfile();
+    const sale = await this.getSaleDetail(saleId);
+    if (!sale) {
+      throw new Error("Vente introuvable. Elle a peut-etre ete supprimee sur un autre poste.");
+    }
+    if (sale.cancellation) {
+      throw new Error("Cette vente est deja annulee.");
+    }
+    const text = validateSaleCancellation(profile?.role, sale.soldOn, toLocalDay(), reason);
+    const result = await getSupabaseClient().rpc("cancel_web_sale", {
+      p_sale_id: saleId,
+      p_reason: text,
+      p_actor: { id: profile?.id ?? null, name: profile?.fullName ?? "", username: profile?.username ?? "", device: getWebSourceDeviceLabel() },
+    });
+    if (result.error) {
+      if (isNetworkErrorMessage(result.error.message)) {
+        throw new Error("Internet est coupe. Rouvrez la vente quand il revient pour voir si elle est annulee.");
+      }
+      if (/cancel_web_sale|schema cache|could not find/i.test(result.error.message)) {
+        throw new Error("Supabase n'est pas a jour : executez database/supabase-annulation-migration.sql dans Supabase > SQL Editor.");
+      }
+      throw new Error(result.error.message);
+    }
+    // Cancelled: a cut while reading it again must not look like a failure.
+    return this.getSaleDetail(saleId).catch(() => null);
+  },
+
   async listDebtPayments(): Promise<DebtPayment[]> {
     if (window.desktopApi) {
       return window.desktopApi.listDebtPayments();
@@ -4474,6 +4534,10 @@ export const repository = {
     }
     if (!isCreditPaymentMethod(sale.payment_method)) {
       throw new Error("Cette vente n'a pas ete faite a credit.");
+    }
+
+    if ((await listSupabaseCancellations(sale.id)).has(sale.id)) {
+      throw new Error("Cette vente est annulee : il n'y a plus rien a encaisser.");
     }
 
     const previous = await listSupabaseDebtPayments(sale.id);
@@ -4976,7 +5040,7 @@ export const repository = {
         date: formatFrenchDateTime(row.created_at),
         timestamp: row.created_at,
         action:
-          row.action === "create" ? "Creation" : row.action === "update" ? "Mise a jour" : row.action === "delete" ? "Suppression" : row.action,
+          row.action === "create" ? "Creation" : row.action === "update" ? "Mise a jour" : row.action === "delete" ? "Suppression" : row.action === "cancel" ? "Annulation" : row.action,
         target: row.target_id ? `${row.target_table} #${row.target_id}` : row.target_table,
         details: row.details ?? "",
         user: formatAuditActorLabel(row),
@@ -5093,7 +5157,7 @@ export const repository = {
     if (isSupabaseEnabled()) {
       const [products, sales, cybercafeSales, expenses] = await Promise.all([
         this.listProducts(),
-        this.listSales(),
+        this.listSales().then((rows) => rows.filter((sale) => !sale.cancellation)),
         this.listCybercafeSales(),
         this.listExpenses(),
       ]);

@@ -97,6 +97,11 @@ export const ROW_SYNC_SCHEMA: RowSyncTableSchema[] = [
     references: { sale_id: "sales", user_id: "users" },
   },
   {
+    table: "sale_cancellations",
+    columns: ["reason", "cancelled_at", "cancelled_by"],
+    references: { sale_id: "sales" },
+  },
+  {
     table: "purchase_orders",
     columns: ["reference", "supplier", "status", "note", "created_at", "sent_at", "received_at", "receipts_count", "quoted_at", "quote_note"],
     references: { user_id: "users" },

@@ -4,6 +4,8 @@ import { ClientDocumentsPanel } from "./components/ClientDocumentsPanel";
 import { DashboardTab } from "./components/DashboardTab";
 import { HistoryDaySelect, type HistoryChoice } from "./components/HistoryDaySelect";
 import { IdleGuard } from "./components/IdleGuard";
+import { SaleCancelPanel } from "./components/SaleCancelPanel";
+import { canCancelSales } from "./lib/sale-cancel";
 import { ReportPeriodModal } from "./components/ReportPeriodModal";
 import { Icon } from "./components/icons";
 import { DocumentMarksPanel } from "./components/DocumentMarksPanel";
@@ -1031,8 +1033,8 @@ export default function App() {
   const [clients, setClients] = useState<Client[]>([]);
   const [allExpenses, setExpenses] = useState<ExpenseItem[]>([]);
   const [users, setUsers] = useState<AppUser[]>([]);
-  const [allSales, setSales] = useState<SaleRecord[]>([]);
-  const [allDebtPayments, setDebtPayments] = useState<DebtPayment[]>([]);
+  const [everySale, setSales] = useState<SaleRecord[]>([]);
+  const [everyDebtPayment, setDebtPayments] = useState<DebtPayment[]>([]);
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
   const [proformas, setProformas] = useState<Proforma[]>([]);
   const [clientProfiles, setClientProfiles] = useState<ClientDocumentProfile[]>([]);
@@ -1202,7 +1204,12 @@ export default function App() {
         };
   const visibleRange = historyChoice ? historyRange(debtToday, historyChoice.pick) : null;
   const oldestVisibleDay = daysAllowed === null ? null : addDaysTo(debtToday, 1 - daysAllowed);
+  // Cancelled sales, and what was paid on them, count nowhere: they are only shown in the sales list.
+  const allSales = everySale.filter((sale) => !sale.cancellation);
+  const cancelledSaleIds = new Set(everySale.filter((sale) => sale.cancellation).map((sale) => sale.id));
+  const allDebtPayments = everyDebtPayment.filter((payment) => !cancelledSaleIds.has(payment.saleId));
   const sales = rowsInRange(allSales, saleDay, visibleRange);
+  const cancelledSales = rowsInRange(everySale.filter((sale) => sale.cancellation), saleDay, visibleRange);
   const cybercafeSales = rowsInRange(allCybercafeSales, (sale) => toDay(sale.date), visibleRange);
   const mikhmonSales = rowsInRange(allMikhmonSales, (ticket) => toDay(ticket.date), visibleRange);
   const expenses = rowsInRange(allExpenses, (expense) => toDay(expense.date), visibleRange);
@@ -3067,11 +3074,11 @@ export default function App() {
     salesPeriodRangeStart = swappedStart;
   }
 
-  const filteredSales = sales.filter((item) => {
+  const matchesSalesTab = (item: SaleRecord) => {
     const query = normalizeText(saleSearch);
     const matchesQuery =
       !query ||
-      [item.reference, item.clientName, item.itemsSummary ?? "", item.paymentMethod, item.date, item.status].some((value) =>
+      [item.reference, item.clientName, item.itemsSummary ?? "", item.paymentMethod, item.date, item.cancellation ? `annulee ${item.cancellation.reason}` : item.status].some((value) =>
         normalizeText(String(value)).includes(query)
       );
 
@@ -3084,7 +3091,9 @@ export default function App() {
         saleDate.getTime() <= salesPeriodRangeEnd.getTime());
 
     return matchesQuery && matchesPeriod;
-  });
+  };
+  const filteredSales = sales.filter(matchesSalesTab);
+  const filteredCancelledSales = cancelledSales.filter(matchesSalesTab);
   // Cybercafe cash entries are shown in the sales list too, with the same search and period.
   const salesTabCybercafeEntries = cybercafeSales.filter((entry) => {
     const query = normalizeText(saleSearch);
@@ -3105,7 +3114,7 @@ export default function App() {
   const salesTabCybercafeAmount = salesTabCybercafeEntries.reduce((sum, entry) => sum + entry.amount, 0);
   // Newest day first; on the same day, invoices keep their order and the cybercafe entries come after.
   const salesTabRows: Array<{ kind: "sale"; sale: SaleRecord } | { kind: "cybercafe"; entry: CybercafeSale }> = [
-    ...filteredSales.map((sale) => ({ kind: "sale" as const, sale })),
+    ...[...filteredSales, ...filteredCancelledSales].sort((left, right) => right.id - left.id).map((sale) => ({ kind: "sale" as const, sale })),
     ...salesTabCybercafeEntries.map((entry) => ({ kind: "cybercafe" as const, entry })),
   ].sort((left, right) => {
     const leftDay = parseSaleDate(left.kind === "sale" ? left.sale.date : left.entry.date)?.getTime() ?? 0;
@@ -3830,6 +3839,16 @@ export default function App() {
     });
     setInvoiceMessage("");
     setActiveModal("saleDetail");
+  }
+
+  async function handleCancelSale(reason: string) {
+    if (!selectedSaleDetail) return;
+    const { reference } = selectedSaleDetail;
+    const updated = await repository.cancelSale(selectedSaleDetail.id, reason);
+    if (updated) setSelectedSaleDetail(updated);
+    else closeModal();
+    await loadData({ quiet: true });
+    showToast("success", `Vente ${reference} annulée. Les articles sont revenus dans le stock.`);
   }
 
   /** Saves the currency chosen for this sale's A4 invoice, so a reprint gives the same invoice. */
@@ -4673,7 +4692,7 @@ export default function App() {
             <div className="sales-summary">
               <div className="sales-indicator neutral">
                 <span>Ventes affichees</span>
-                <strong>{salesTabRows.length}</strong>
+                <strong>{salesTabRows.length - filteredCancelledSales.length}</strong>
               </div>
               <div className="sales-indicator success">
                 <span>Montant total</span>
@@ -4703,6 +4722,12 @@ export default function App() {
                 <span>Clients comptoir</span>
                 <strong>{totalCounterSales}</strong>
               </div>
+              {filteredCancelledSales.length > 0 ? (
+                <div className="sales-indicator neutral">
+                  <span>Ventes annulées ({filteredCancelledSales.length}), non comptées</span>
+                  <strong>{formatCurrency(filteredCancelledSales.reduce((sum, sale) => sum + sale.amount, 0))}</strong>
+                </div>
+              ) : null}
               {invoiceSeriesInfo ? (
                 <div className="sales-indicator neutral">
                   <span>Prochaine reference</span>
@@ -4744,7 +4769,7 @@ export default function App() {
               <span className="section-count">{salesTabRows.length} resultat(s)</span>
             </div>
             {saleError ? <p className="error-text">{saleError}</p> : null}
-            {sales.length === 0 && cybercafeSales.length === 0 ? (
+            {sales.length === 0 && cancelledSales.length === 0 && cybercafeSales.length === 0 ? (
               <EmptyState
                 title="Aucune vente enregistree"
                 description="Creez une nouvelle vente pour commencer a alimenter votre historique commercial."
@@ -4791,7 +4816,7 @@ export default function App() {
                     }
                     const sale = row.sale;
                     return (
-                    <tr key={sale.id}>
+                    <tr key={sale.id} className={sale.cancellation ? "sale-cancelled" : undefined}>
                       <td className="sales-reference-cell">{sale.reference}</td>
                       <td>{sale.clientName}</td>
                       <td className="sales-detail-cell">{sale.itemsSummary || "-"}</td>
@@ -4800,11 +4825,15 @@ export default function App() {
                       <td>{sale.itemsCount}</td>
                       <td>{sale.isCredit ? "Credit" : sale.paymentMethod}</td>
                       <td>
+                        {sale.cancellation ? (
+                          <span className="sales-status cancelled" title={sale.cancellation.reason}>Annulée</span>
+                        ) : (
                         <span className={`sales-status ${sale.status === "Payee" ? "success" : "warning"}`}>
                           {sale.status}
                         </span>
+                        )}
                       </td>
-                      <td>{renderDebtStatus(sale)}</td>
+                      <td>{sale.cancellation ? "-" : renderDebtStatus(sale)}</td>
                       <td>
                         <button className="ghost-btn muted" type="button" onClick={() => void handleSelectSale(sale.id)}>
                           Consulter
@@ -6644,13 +6673,19 @@ export default function App() {
                 Pour ce client : {describeCompanyInfoChanges(selectedSaleDetail.clientName, clientProfiles)}.
               </p>
             ) : null}
+            {selectedSaleDetail.cancellation ? (
+              <p className="sale-cancelled-note">
+                <strong>Vente annulée</strong> le {selectedSaleDetail.cancellation.date}
+                {selectedSaleDetail.cancellation.userName ? ` par ${selectedSaleDetail.cancellation.userName}` : ""}. Motif : {selectedSaleDetail.cancellation.reason}
+              </p>
+            ) : null}
             {selectedSaleDetail.isCredit ? (
               <div className="sale-credit-detail">
                 <div className="sale-credit-detail-row">
                   <span>Telephone: {selectedSaleDetail.clientPhone || "-"}</span>
                   <span>Deja paye: {formatCurrency(selectedSaleDetail.amountPaid)}</span>
                   <span>A payer avant le: {formatDayFr(selectedSaleDetail.dueDate)}</span>
-                  {renderDebtStatus(selectedSaleDetail)}
+                  {selectedSaleDetail.cancellation ? null : renderDebtStatus(selectedSaleDetail)}
                   {selectedSaleDetail.balanceDue > 0 ? (
                     <button className="primary-btn" type="button" onClick={() => openDebtPayment(selectedSaleDetail.id)}>
                       Encaisser un versement
@@ -6751,6 +6786,13 @@ export default function App() {
                 </tbody>
               </table>
             </div>
+            {canCancelSales(currentUser?.role) && !selectedSaleDetail.cancellation ? (
+              <SaleCancelPanel
+                key={selectedSaleDetail.id}
+                received={selectedSaleDetail.amountPaid > 0 ? formatCurrency(selectedSaleDetail.amountPaid) : null}
+                onCancelSale={handleCancelSale}
+              />
+            ) : null}
           </div>
         </Modal>
       ) : null}

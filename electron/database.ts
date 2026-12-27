@@ -35,6 +35,7 @@ import {
   validateRepaymentAmount,
   type CreditTerms,
 } from "../src/lib/credit";
+import { validateSaleCancellation } from "../src/lib/sale-cancel";
 import { mergeSaleLines, normalizePackSettings, resolveSaleLine, summarizeSaleLines, unitsRequestedByProduct } from "../src/lib/packaging";
 import { assertDocumentMark, isDocumentMarkImage } from "../src/lib/document-marks";
 import { companyInfoFor, normalizeClientDocumentProfile } from "../src/lib/company";
@@ -272,6 +273,9 @@ type SaleRow = {
   due_date: string | null;
   client_phone: string | null;
   repaid: number;
+  cancel_reason?: string | null;
+  cancelled_at?: string | null;
+  cancelled_by?: string | null;
 };
 
 type PurchaseOrderRow = {
@@ -335,7 +339,10 @@ const SALE_CREDIT_COLUMNS_SQL = `
           s.amount_paid,
           s.due_date,
           c.phone AS client_phone,
-          COALESCE((SELECT SUM(dp.amount) FROM debt_payments dp WHERE dp.sale_id = s.id), 0) AS repaid`;
+          COALESCE((SELECT SUM(dp.amount) FROM debt_payments dp WHERE dp.sale_id = s.id), 0) AS repaid,
+          (SELECT sc.reason FROM sale_cancellations sc WHERE sc.sale_id = s.id ORDER BY sc.cancelled_at, sc.id LIMIT 1) AS cancel_reason,
+          (SELECT sc.cancelled_at FROM sale_cancellations sc WHERE sc.sale_id = s.id ORDER BY sc.cancelled_at, sc.id LIMIT 1) AS cancelled_at,
+          (SELECT sc.cancelled_by FROM sale_cancellations sc WHERE sc.sale_id = s.id ORDER BY sc.cancelled_at, sc.id LIMIT 1) AS cancelled_by`;
 
 type SaleItemRow = {
   line_type: "product" | "service";
@@ -663,6 +670,7 @@ export class LocalDatabase {
     this.ensureReplenishmentLotColumns();
     this.ensureAuditLogColumns();
     this.ensureCreditColumns();
+    this.ensureSaleCancellationsTable();
     this.ensurePackColumns();
     this.ensurePurchaseOrderTables();
     this.ensureDocumentMarksTable();
@@ -1341,6 +1349,50 @@ export class LocalDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_debt_payments_sale ON debt_payments(sale_id);
     `);
+  }
+
+  /** Cancelled sales, in their own table: two PCs changing the same sale cannot erase a cancellation. */
+  private ensureSaleCancellationsTable() {
+    const existed = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sale_cancellations'").get();
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS sale_cancellations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sale_id INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        cancelled_at TEXT NOT NULL,
+        cancelled_by TEXT NOT NULL DEFAULT '',
+        FOREIGN KEY (sale_id) REFERENCES sales(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_sale_cancellations_sale ON sale_cancellations(sale_id);
+    `);
+    // Sales cancelled on another PC before this version: read the cloud from the start once to get them.
+    const syncedBefore = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'row_sync_state'").get();
+    if (!existed && syncedBefore) this.db.prepare("UPDATE row_sync_state SET last_pulled_version = 0 WHERE id = 1").run();
+  }
+
+  /** The sale stays in the list, its articles go back in stock and it counts in no total. */
+  cancelSale(saleId: number, reason: string): SaleDetail | null {
+    this.requirePermission("manage_sales");
+    const sale = this.getSaleDetail(saleId);
+    if (!sale) {
+      throw new Error("Vente introuvable. Elle a peut-etre ete supprimee sur un autre poste.");
+    }
+    if (sale.cancellation) {
+      throw new Error("Cette vente est deja annulee.");
+    }
+    const userId = this.getActorUserId();
+    const actor = userId ? this.getUserRowById(userId) : undefined;
+    const text = validateSaleCancellation(actor?.role as UserRole | undefined, sale.soldOn, toLocalDay(), reason);
+
+    this.db.transaction(() => {
+      this.db
+        .prepare("INSERT INTO sale_cancellations (sale_id, reason, cancelled_at, cancelled_by) VALUES (?, ?, ?, ?)")
+        .run(saleId, text, new Date().toISOString(), actor?.full_name ?? "");
+      // Without its stock movements the sale no longer takes anything out. Doing it twice changes nothing.
+      this.db.prepare("DELETE FROM stock_movements WHERE source_table = 'sales' AND source_id = ? AND movement_type = 'vente'").run(saleId);
+      this.logAction(userId, "cancel", "sales", saleId, `Vente ${sale.reference} annulee (${sale.amount} FC). Motif : ${text}`);
+    })();
+    return this.getSaleDetail(saleId);
   }
 
   private ensureAuditLogColumns() {
@@ -2035,10 +2087,15 @@ export class LocalDatabase {
   /** Credit part of a sale: paid so far, still owed, status. */
   private mapSaleCredit(row: SaleRow) {
     const isCredit = isCreditPaymentMethod(row.payment_method);
-    const balanceDue = isCredit ? computeBalanceDue(row.total_amount, row.amount_paid ?? 0, Number(row.repaid ?? 0)) : 0;
+    const unpaid = isCredit ? computeBalanceDue(row.total_amount, row.amount_paid ?? 0, Number(row.repaid ?? 0)) : 0;
+    const cancelled = Boolean(row.cancelled_at);
+    const balanceDue = cancelled ? 0 : unpaid;
     return {
       isCredit,
-      amountPaid: roundMoney(row.total_amount - balanceDue),
+      cancellation: cancelled
+        ? { reason: row.cancel_reason ?? "", date: this.formatDateTime(String(row.cancelled_at)), userName: row.cancelled_by ?? "" }
+        : null,
+      amountPaid: roundMoney(row.total_amount - unpaid),
       balanceDue,
       dueDate: isCredit ? row.due_date : null,
       clientPhone: row.client_phone ?? "",
@@ -2091,6 +2148,10 @@ export class LocalDatabase {
 
     if (!sale) {
       throw new Error("Vente introuvable.");
+    }
+
+    if (sale.cancelled_at) {
+      throw new Error("Cette vente est annulee : il n'y a plus rien a encaisser.");
     }
 
     if (!isCreditPaymentMethod(sale.payment_method)) {
@@ -2704,6 +2765,7 @@ export class LocalDatabase {
       replenishments: this.db.prepare("SELECT id, product_id, quantity, purchase_price, supplier, lot_number, transport_total, replenished_at, cycle_id, NULL as user_id, note FROM replenishments ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       sales: this.db.prepare("SELECT id, reference, client_id, sold_at, total_amount, payment_method, cycle_id, NULL as user_id, amount_paid, due_date FROM sales ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       debtPayments: this.db.prepare("SELECT id, sale_id, amount, paid_at, payment_method, note, NULL as user_id FROM debt_payments ORDER BY id ASC").all() as Array<Record<string, unknown>>,
+      saleCancellations: this.db.prepare("SELECT id, sale_id, reason, cancelled_at, cancelled_by FROM sale_cancellations ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       purchaseOrders: this.db.prepare("SELECT id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, NULL as user_id FROM purchase_orders ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       purchaseOrderItems: this.db.prepare("SELECT id, order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note, quoted_price, quoted_lot_price, quoted_lot_size FROM purchase_order_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       purchaseOrderFiles: this.db.prepare("SELECT id, order_id, file_name, mime_type, size_bytes, storage_path, added_at, NULL as user_id FROM purchase_order_files ORDER BY id ASC").all() as Array<Record<string, unknown>>,
@@ -2752,6 +2814,7 @@ export class LocalDatabase {
       this.db.prepare("DELETE FROM purchase_order_items").run();
       this.db.prepare("DELETE FROM purchase_orders").run();
       this.db.prepare("DELETE FROM debt_payments").run();
+      this.db.prepare("DELETE FROM sale_cancellations").run();
       this.db.prepare("DELETE FROM sale_items").run();
       this.db.prepare("DELETE FROM sale_service_items").run();
       this.db.prepare("DELETE FROM cybercafe_sales").run();
@@ -2809,6 +2872,10 @@ export class LocalDatabase {
       const insertDebtPayments = this.db.prepare(`
         INSERT INTO debt_payments (id, sale_id, amount, paid_at, payment_method, note, user_id)
         VALUES (@id, @sale_id, @amount, @paid_at, @payment_method, @note, @user_id)
+      `);
+      const insertSaleCancellations = this.db.prepare(`
+        INSERT INTO sale_cancellations (id, sale_id, reason, cancelled_at, cancelled_by)
+        VALUES (@id, @sale_id, @reason, @cancelled_at, @cancelled_by)
       `);
       const insertPurchaseOrders = this.db.prepare(`
         INSERT INTO purchase_orders (id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, user_id)
@@ -2879,6 +2946,7 @@ export class LocalDatabase {
       (snapshot.replenishments ?? []).forEach((row) => insertReplenishments.run(toSqliteParams(insertReplenishments, row)));
       (snapshot.sales ?? []).forEach((row) => insertSales.run(toSqliteParams(insertSales, row)));
       (snapshot.debtPayments ?? []).forEach((row) => insertDebtPayments.run(toSqliteParams(insertDebtPayments, row)));
+      (snapshot.saleCancellations ?? []).forEach((row) => insertSaleCancellations.run(toSqliteParams(insertSaleCancellations, row)));
       (snapshot.saleItems ?? []).forEach((row) => insertSaleItems.run(toSqliteParams(insertSaleItems, row)));
       (snapshot.saleServiceItems ?? []).forEach((row) => insertSaleServiceItems.run(toSqliteParams(insertSaleServiceItems, row)));
       (snapshot.cybercafeSales ?? []).forEach((row) => insertCybercafeSales.run(toSqliteParams(insertCybercafeSales, row)));
@@ -3451,12 +3519,12 @@ export class LocalDatabase {
     const totalStock = products.reduce((sum, item) => sum + item.quantity, 0);
     const today = new Date().toISOString().slice(0, 10);
     const dailySales = this.db
-      .prepare("SELECT COUNT(*) AS count FROM sales WHERE substr(sold_at, 1, 10) = ?")
+      .prepare("SELECT COUNT(*) AS count FROM sales WHERE substr(sold_at, 1, 10) = ? AND id NOT IN (SELECT sale_id FROM sale_cancellations)")
       .get(today) as { count: number };
     const dailyCybercafeSales = this.db
       .prepare("SELECT COUNT(*) AS count FROM cybercafe_sales WHERE substr(sold_at, 1, 10) = ?")
       .get(today) as { count: number };
-    const totalSalesRow = this.db.prepare("SELECT COALESCE(SUM(total_amount), 0) AS total FROM sales").get() as { total: number };
+    const totalSalesRow = this.db.prepare("SELECT COALESCE(SUM(total_amount), 0) AS total FROM sales WHERE id NOT IN (SELECT sale_id FROM sale_cancellations)").get() as { total: number };
     const totalCybercafeRow = this.db.prepare("SELECT COALESCE(SUM(total_amount), 0) AS total FROM cybercafe_sales").get() as { total: number };
     const totalExpensesRow = this.db.prepare("SELECT COALESCE(SUM(amount), 0) AS total FROM expenses").get() as { total: number };
     const totalSalesAmount = Number(totalSalesRow.total ?? 0) + Number(totalCybercafeRow.total ?? 0);
@@ -4378,6 +4446,8 @@ export class LocalDatabase {
         return "Mise a jour";
       case "delete":
         return "Suppression";
+      case "cancel":
+        return "Annulation";
       default:
         return action;
     }

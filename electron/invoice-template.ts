@@ -81,7 +81,7 @@ function buildA4Markup(sale: SaleDetail, logoDataUri: string, marks: DocumentMar
           </div>
         </div>
         <div class="invoice-title">
-          <h2>FACTURE</h2>
+          <h2>${sale.cancellation ? "FACTURE ANNULÉE" : "FACTURE"}</h2>
           <p>${escapeHtml(sale.reference)}</p>
           <p>${escapeHtml(sale.date)}</p>
         </div>
@@ -173,7 +173,7 @@ function buildReceiptMarkup(sale: SaleDetail, logoDataUri: string, info: Company
       <div class="receipt-separator"></div>
 
       <div class="receipt-meta">
-        <div><span>Ticket</span><strong>${escapeHtml(sale.reference)}</strong></div>
+        <div><span>${sale.cancellation ? "TICKET ANNULÉ" : "Ticket"}</span><strong>${escapeHtml(sale.reference)}</strong></div>
         <div><span>Date</span><strong>${escapeHtml(sale.date)}</strong></div>
         <div><span>Client</span><strong>${escapeHtml(sale.clientName)}</strong></div>
         <div><span>Paiement</span><strong>${escapeHtml(paymentMethodLabel(sale.paymentMethod))}</strong></div>

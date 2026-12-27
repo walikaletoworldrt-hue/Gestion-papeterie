@@ -85,6 +85,7 @@ contextBridge.exposeInMainWorld("desktopApi", {
   importMikhmonCsv: (fileName: string, content: string): Promise<MikhmonImportSummary> => invoke("cybercafe:mikhmon:import", fileName, content),
   listSales: (): Promise<SaleRecord[]> => invoke("sales:list"),
   createSale: (draft: SaleDraft): Promise<SaleRecord[]> => invoke("sales:create", draft),
+  cancelSale: (saleId: number, reason: string) => invoke("sales:cancel", saleId, reason),
   getSaleDetail: (saleId: number): Promise<SaleDetail | null> => invoke("sales:detail", saleId),
   listDebtPayments: () => invoke("debts:payments"),
   createDebtPayment: (draft: DebtPaymentDraft) => invoke("debts:pay", draft),

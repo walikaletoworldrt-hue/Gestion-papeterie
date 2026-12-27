@@ -238,6 +238,9 @@ export type SaleServiceItemDraft = {
   quantity: number;
 };
 
+/** Why and by whom a sale was cancelled. A cancelled sale stays visible but counts nowhere. */
+export type SaleCancellation = { reason: string; date: string; userName: string };
+
 export type SaleRecord = {
   id: number;
   reference: string;
@@ -262,6 +265,7 @@ export type SaleRecord = {
   clientPhone: string;
   /** Day of the sale (YYYY-MM-DD, this computer's calendar). */
   soldOn: string;
+  cancellation?: SaleCancellation | null;
 };
 
 export type SaleDetailItem = {
@@ -300,6 +304,7 @@ export type SaleDetail = {
   clientPhone: string;
   /** Day of the sale (YYYY-MM-DD, this computer's calendar). */
   soldOn: string;
+  cancellation?: SaleCancellation | null;
   /** Repayments received after the sale, oldest first. */
   payments: DebtPayment[];
   /** A4 invoice printed in dollars with this rate (francs for 1 $). The sale itself stays in francs. */
@@ -571,6 +576,8 @@ export type SyncSnapshot = {
   inventoryCycles: Array<Record<string, unknown>>;
   /** Missing in backups made before credit sales existed. */
   debtPayments?: Array<Record<string, unknown>>;
+  /** Missing in backups made before sales could be cancelled. */
+  saleCancellations?: Array<Record<string, unknown>>;
   /** Missing in backups made before purchase orders existed. */
   purchaseOrders?: Array<Record<string, unknown>>;
   purchaseOrderItems?: Array<Record<string, unknown>>;
@@ -695,6 +702,7 @@ export type DesktopApi = {
   importMikhmonCsv: (fileName: string, content: string) => Promise<MikhmonImportSummary>;
   listSales: () => Promise<SaleRecord[]>;
   createSale: (draft: SaleDraft) => Promise<SaleRecord[]>;
+  cancelSale: (saleId: number, reason: string) => Promise<SaleDetail | null>;
   getSaleDetail: (saleId: number) => Promise<SaleDetail | null>;
   listDebtPayments: () => Promise<DebtPayment[]>;
   createDebtPayment: (draft: DebtPaymentDraft) => Promise<DebtPayment[]>;

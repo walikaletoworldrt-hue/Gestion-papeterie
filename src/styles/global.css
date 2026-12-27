@@ -1278,6 +1278,63 @@ h2 {
   color: #d97706;
 }
 
+.sales-status.cancelled {
+  color: #b42318;
+}
+
+.sale-cancelled td:not(:last-child) {
+  color: #94a3b8;
+}
+
+.sale-cancelled .sales-amount-cell {
+  text-decoration: line-through;
+}
+
+.sale-cancelled-note {
+  margin: 0;
+  padding: 0.7rem 0.9rem;
+  border-radius: 10px;
+  background: rgba(180, 35, 24, 0.08);
+  color: #b42318;
+}
+
+.sale-cancel {
+  margin-top: 1rem;
+}
+
+.sale-cancel.open {
+  display: grid;
+  gap: 0.7rem;
+  padding: 0.9rem;
+  border: 1px solid rgba(180, 35, 24, 0.35);
+  border-radius: 10px;
+}
+
+.sale-cancel ul {
+  margin: 0;
+  padding-left: 1.2rem;
+}
+
+.sale-cancel label {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.sale-cancel-reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.sale-cancel .ghost-btn.danger {
+  color: #b42318;
+  border-color: rgba(180, 35, 24, 0.45);
+}
+
+.sale-cancel .ghost-btn.active {
+  border-color: #b42318;
+}
+
 .products-table-wrap {
   border-color: #d9e4f2;
   background: #fff;

@@ -94,6 +94,7 @@ function registerIpc() {
   ipcMain.handle("inventory:reset-cycle", () => database.resetInventoryCycle());
   ipcMain.handle("sales:list", () => database.listSales());
   ipcMain.handle("sales:create", (_event, draft: SaleDraft) => database.createSale(draft));
+  ipcMain.handle("sales:cancel", (_event, saleId: number, reason: string) => database.cancelSale(saleId, reason));
   ipcMain.handle("sales:invoice-series", () => database.getInvoiceSeriesInfo());
   ipcMain.handle("sales:advance-series", () => database.advanceInvoiceSeries());
   ipcMain.handle("sales:set-device-code", (_event, code: string) => database.setDeviceCode(code));
