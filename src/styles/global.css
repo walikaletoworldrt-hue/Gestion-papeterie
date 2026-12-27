@@ -4014,3 +4014,78 @@ button.status-chip {
   margin: 0 0 0.8rem;
   color: #58708f;
 }
+
+/* Login card: glass over the background picture. The dark tint keeps white text readable everywhere on it. */
+.login-shell .login-panel {
+  border: 1px solid rgba(190, 222, 255, 0.34);
+  background:
+    linear-gradient(150deg, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0.05) 42%, rgba(255, 255, 255, 0.08) 100%),
+    rgba(7, 26, 63, 0.14);
+  -webkit-backdrop-filter: blur(4px) saturate(1.3);
+  backdrop-filter: blur(4px) saturate(1.3);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.42),
+    inset 0 0 22px rgba(150, 205, 255, 0.1),
+    0 24px 60px rgba(2, 8, 24, 0.45);
+}
+
+/* The logo is dark: it needs its own white plate. */
+.login-shell .login-panel .login-brand-mark {
+  width: fit-content;
+  padding: 0.6rem 1.1rem;
+  border-radius: 0.95rem;
+  background: #fff;
+  box-shadow: 0 6px 18px rgba(2, 8, 24, 0.22);
+}
+
+.login-shell .login-panel .login-brand-banner {
+  margin-bottom: 0.8rem;
+}
+
+.login-shell .login-panel :is(.login-title, h1, h2, label) {
+  color: #fff;
+}
+
+.login-shell .login-panel :is(.login-subtitle, .login-copy, .login-kicker, .login-panel-header p) {
+  color: #dcebfc;
+}
+
+.login-shell .login-panel-section {
+  border-top-color: rgba(255, 255, 255, 0.22);
+}
+
+.login-shell .login-form input {
+  border-color: rgba(255, 255, 255, 0.55);
+  background: rgba(255, 255, 255, 0.94);
+  color: #0f1b2d;
+}
+
+.login-shell .login-form input:focus {
+  border-color: #6fd0ff;
+  background: #fff;
+  box-shadow: 0 0 0 3px rgba(111, 208, 255, 0.4);
+}
+
+.login-shell .login-forgot-password {
+  color: #fff;
+}
+
+.login-shell .login-forgot-password:focus-visible {
+  outline: 2px solid #6fd0ff;
+  outline-offset: 3px;
+  border-radius: 0.3rem;
+}
+
+/* Red on blue glass cannot be read: errors keep a light background. */
+.login-shell .login-panel .error-text {
+  margin: 0;
+  padding: 0.6rem 0.8rem;
+  border-radius: 0.65rem;
+  background: #fff1f0;
+  color: #b42318;
+  font-size: 0.84rem;
+}
+
+.login-shell .login-panel .ghost-btn {
+  background: rgba(255, 255, 255, 0.94);
+}
