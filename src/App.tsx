@@ -739,6 +739,14 @@ function parseSaleDate(value: string) {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
+/** "14:05" today, "25/12 14:05" another day. */
+function formatSyncMoment(value: string) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  const time = date.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+  return toLocalDay(date) === toLocalDay() ? time : `${date.toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" })} ${time}`;
+}
+
 function startOfDay(date: Date) {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate());
 }
@@ -1055,6 +1063,12 @@ export default function App() {
   const syncInFlightRef = useRef(false);
   const autoSyncRef = useRef<(trigger: "startup" | "online" | "interval") => Promise<void>>(async () => undefined);
   const autoSyncRetryAtRef = useRef(0);
+  /** Last cloud change known after a sync, and when to look at the cloud again. */
+  const cloudWatchRef = useRef<{ version: number | null; checkAt: number; followUpAt: number }>({ version: null, checkAt: 0, followUpAt: 0 });
+  const [cloudState, setCloudState] = useState<"unknown" | "current" | "behind">("unknown");
+  const cloudCheckInFlightRef = useRef(false);
+  const saleInFlightRef = useRef(false);
+  const [saleBusy, setSaleBusy] = useState(false);
   const lastAutoSyncErrorRef = useRef("");
   const internetDownRef = useRef(false);
   const [supplyHistory, setSupplyHistory] = useState<SupplyHistoryItem[]>([]);
@@ -1128,6 +1142,8 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [startupIssue, setStartupIssue] = useState("");
   const [currentUser, setCurrentUser] = useState<AppUser | null>(null);
+  const signedInUserIdRef = useRef<number | null>(null);
+  signedInUserIdRef.current = currentUser?.id ?? null;
   const [loginIdentifier, setLoginIdentifier] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
   const [showLoginPassword, setShowLoginPassword] = useState(false);
@@ -1311,8 +1327,11 @@ export default function App() {
     window.localStorage.setItem(stockWeeklyLaborCostStorageKey, String(stockWeeklyLaborCost));
   }, [stockWeeklyLaborCost]);
 
-  async function loadData() {
-    setLoading(true);
+  /** `quiet` keeps the figures on screen while they are refreshed in the background. */
+  async function loadData(options: { quiet?: boolean } = {}) {
+    if (!options.quiet) {
+      setLoading(true);
+    }
     setStartupIssue("");
 
     if (!currentUser) {
@@ -2504,7 +2523,14 @@ export default function App() {
       return;
     }
 
+    // A double click must not record the sale twice.
+    if (saleInFlightRef.current) {
+      return;
+    }
+
     try {
+      saleInFlightRef.current = true;
+      setSaleBusy(true);
       await repository.createSale({
         clientId: null,
         clientName: saleClientName,
@@ -2543,6 +2569,9 @@ export default function App() {
     } catch (error) {
       setSaleError(error instanceof Error ? error.message : "La vente a echoue.");
       showToast("error", error instanceof Error ? error.message : "La vente a echoue.");
+    } finally {
+      saleInFlightRef.current = false;
+      setSaleBusy(false);
     }
   }
 
@@ -3114,17 +3143,13 @@ export default function App() {
   const salesPeriodUnpaid = roundMoney(filteredSales.reduce((sum, sale) => sum + sale.balanceDue, 0));
   const salesPeriodNetAmount = salesPeriodCollected - salesPeriodExpensesTotal;
 
-  // Read from the initial stock table: the supply history only holds the last 100 movements.
   const initialStockByProduct = new Map(initialStocks.map((item) => [item.productId, item.quantity]));
   const stockRows = currentStock.map((item) => {
     const product = products.find((entry) => entry.id === item.productId);
     const initialStock = initialStockByProduct.get(item.productId) ?? 0;
-    const replenishments = supplyHistory
-      .filter((entry) => entry.product === item.productName && entry.movementType === "reapprovisionnement")
-      .reduce((sum, entry) => sum + entry.quantity, 0);
-    const salesUnits = supplyHistory
-      .filter((entry) => entry.product === item.productName && entry.movementType === "vente")
-      .reduce((sum, entry) => sum + entry.quantity, 0);
+    // Entries are the initial stock and the supplies; the only exits are the sales.
+    const replenishments = Math.max(0, item.quantityIn - initialStock);
+    const salesUnits = item.quantityOut;
     const status =
       item.currentStock <= 0 ? "Rupture" : item.currentStock <= item.alertThreshold ? "Stock faible" : "OK";
 
@@ -3308,6 +3333,57 @@ export default function App() {
     void window.desktopApi?.setInternetReachable?.(reachable).catch(() => undefined);
   }
 
+  /** Never waits more than 10 seconds on a slow connection. */
+  function readCloudVersion() {
+    return Promise.race([
+      repository.getCloudVersion(),
+      new Promise<never>((_, reject) => window.setTimeout(() => reject(new Error("Internet trop lent (timeout).")), 10_000)),
+    ]);
+  }
+
+  /** Full sync, remembering the cloud version so the next checks only sync when there is something new. */
+  async function syncAndWatchCloud() {
+    const before = await readCloudVersion().catch(() => null);
+    const nextStatus = await repository.syncDesktopToCloud();
+    const after = await readCloudVersion().catch(() => null);
+    const watch = cloudWatchRef.current;
+    // Another device may have been writing during this sync: look once more a little later.
+    const settled = before !== null && before === watch.version && before === after;
+    cloudWatchRef.current = { version: after, checkAt: Date.now() + 60_000, followUpAt: after === null || settled ? 0 : Date.now() + 70_000 };
+    setCloudState(after === null ? "unknown" : "current");
+    return nextStatus;
+  }
+
+  /** Once a minute at most: has another device or the web changed something? */
+  async function cloudHasNews() {
+    const watch = cloudWatchRef.current;
+    if (cloudCheckInFlightRef.current || Date.now() < watch.checkAt) {
+      return false;
+    }
+    watch.checkAt = Date.now() + 60_000;
+    try {
+      cloudCheckInFlightRef.current = true;
+      const version = await readCloudVersion();
+      if (version === null) {
+        return false;
+      }
+      if (version !== watch.version) {
+        setCloudState("behind");
+        return true;
+      }
+      return watch.followUpAt > 0 && Date.now() >= watch.followUpAt;
+    } catch (error) {
+      setCloudState("unknown");
+      if (isNetworkErrorMessage(error instanceof Error ? error.message : "")) {
+        reportInternetReachable(false);
+        autoSyncRetryAtRef.current = Date.now() + 60_000;
+      }
+      return false;
+    } finally {
+      cloudCheckInFlightRef.current = false;
+    }
+  }
+
   async function handleSyncNow() {
     if (syncInFlightRef.current) {
       return;
@@ -3316,7 +3392,7 @@ export default function App() {
     try {
       syncInFlightRef.current = true;
       setSyncBusy(true);
-      const nextStatus = await repository.syncDesktopToCloud();
+      const nextStatus = await syncAndWatchCloud();
       reportInternetReachable(true);
       lastAutoSyncErrorRef.current = "";
       setSyncStatus(nextStatus);
@@ -3327,6 +3403,7 @@ export default function App() {
     } catch (error) {
       const message = error instanceof Error ? error.message : "Synchronisation impossible.";
       if (isNetworkErrorMessage(message)) {
+        setCloudState("unknown");
         reportInternetReachable(false);
       }
       // A partial sync may still have brought data: refresh anyway.
@@ -3340,7 +3417,8 @@ export default function App() {
 
   /**
    * Sends this PC's waiting changes without a click: when the Internet comes back, at login,
-   * and every 30 seconds while something is waiting. Silent when there is no Internet.
+   * and every 30 seconds while something is waiting. Also fetches what the other devices and the web
+   * changed, checked once a minute. Silent when there is no Internet.
    */
   async function runAutoSync(trigger: "startup" | "online" | "interval") {
     if (!window.desktopApi || !repository.hasSupabaseConfig || !currentUser || syncInFlightRef.current) {
@@ -3361,26 +3439,31 @@ export default function App() {
     } catch {
       return;
     }
-    // Nothing waiting: only check whether the Internet is back, so new operations are no longer marked offline.
-    if (pending === 0 && trigger === "interval" && !internetDownRef.current) {
+    // Nothing waiting here: sync only for news from the cloud, or to check whether the Internet is back.
+    // This check is not a sync: it neither delays the automatic logout nor blocks the sync button.
+    if (pending === 0 && trigger === "interval" && !internetDownRef.current && !(await cloudHasNews())) {
+      return;
+    }
+    if (syncInFlightRef.current || signedInUserIdRef.current !== currentUser.id) {
       return;
     }
 
     try {
       syncInFlightRef.current = true;
       setSyncBusy(true);
-      const nextStatus = await repository.syncDesktopToCloud();
+      const nextStatus = await syncAndWatchCloud();
       reportInternetReachable(true);
       autoSyncRetryAtRef.current = 0;
       lastAutoSyncErrorRef.current = "";
       setSyncStatus(nextStatus);
-      await loadData();
+      await loadData({ quiet: true });
       if (pending > 0) {
         showToast("success", `Envoi automatique termine : ${pending} changement(s) de ce poste envoye(s).`);
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : "Synchronisation impossible.";
       if (isNetworkErrorMessage(message)) {
+        setCloudState("unknown");
         reportInternetReachable(false);
         autoSyncRetryAtRef.current = Date.now() + 60_000;
       } else {
@@ -3837,7 +3920,7 @@ export default function App() {
   return (
     <div className={`app-shell ${activeModal === "expenseReport" ? "printing-expense-report" : ""}`.trim()}>
       <IdleGuard
-        isBusy={() => syncInFlightRef.current || Boolean(window.desktopApi?.isBusy())}
+        isBusy={() => syncInFlightRef.current || saleInFlightRef.current || Boolean(window.desktopApi?.isBusy())}
         onExpire={() => void handleIdleExpiry()}
       />
       <header className="topbar">
@@ -3882,8 +3965,17 @@ export default function App() {
                     {`${syncStatus.pendingChanges} en attente`}
                   </button>
                 ) : (
-                  <span className={`status-chip ${syncStatus.cloudHasChanges ? "pending" : ""}`}>
-                    {syncStatus.cloudHasChanges ? "Cloud modifié" : syncStatus.lastSyncedAt ? "À jour" : "Jamais synchronisé"}
+                  <span
+                    className={`status-chip ${cloudState === "behind" ? "pending" : ""}`}
+                    title={syncStatus.lastSyncedAt ? `Dernière synchronisation : ${formatSyncMoment(syncStatus.lastSyncedAt)}` : undefined}
+                  >
+                    {!syncStatus.lastSyncedAt
+                      ? "Jamais synchronisé"
+                      : cloudState === "behind"
+                        ? "Du nouveau à recevoir"
+                        : cloudState === "current" && syncStatus.online
+                          ? "À jour"
+                          : `Synchro : ${formatSyncMoment(syncStatus.lastSyncedAt)}`}
                   </span>
                 )}
                 <button className="topbar-action-btn main" type="button" onClick={handleSyncButtonClick} disabled={syncBusy}>
@@ -6339,7 +6431,7 @@ export default function App() {
               <button className="ghost-btn muted" type="button" onClick={closeModal}>
                 Annuler
               </button>
-              <button className="primary-btn" type="submit" disabled={saleHasInsufficientStock}>
+              <button className="primary-btn" type="submit" disabled={saleHasInsufficientStock || saleBusy}>
                 Enregistrer et preparer la facture
               </button>
             </div>

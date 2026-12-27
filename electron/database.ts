@@ -3179,39 +3179,22 @@ export class LocalDatabase {
       .prepare(`
         SELECT
           r.id,
-          CASE
-            WHEN r.movement_type = 'stock_initial' THEN s.stock_date
-            WHEN r.movement_type = 'vente' THEN sl.sold_at
-            ELSE rp.replenished_at
-          END AS date,
+          COALESCE(rp.replenished_at, r.movement_date) AS date,
           p.name AS product,
           ABS(r.quantity) AS quantity,
-          CASE
-            WHEN r.movement_type = 'vente' THEN COALESCE(c.name, 'Client comptoir')
-            ELSE p.supplier
-          END AS supplier,
+          p.supplier,
           p.purchase_price,
           p.selling_price,
-          ABS(r.quantity) * CASE
-            WHEN r.movement_type = 'vente' THEN COALESCE(
-              (SELECT SUM(si.line_total) / NULLIF(SUM(si.quantity), 0) FROM sale_items si WHERE si.sale_id = r.source_id AND si.product_id = r.product_id),
-              p.selling_price
-            )
-            ELSE p.purchase_price
-          END AS amount,
+          ABS(r.quantity) * p.purchase_price AS amount,
           rp.lot_number,
           rp.transport_total,
           r.movement_type
         FROM stock_movements r
         INNER JOIN products p ON p.id = r.product_id
-        LEFT JOIN initial_stocks s ON s.id = r.source_id AND r.source_table = 'initial_stocks'
         LEFT JOIN replenishments rp ON rp.id = r.source_id AND r.source_table = 'replenishments'
-        LEFT JOIN sales sl ON sl.id = r.source_id AND r.source_table = 'sales'
-        LEFT JOIN clients c ON c.id = sl.client_id
-        WHERE r.movement_type IN ('stock_initial', 'reapprovisionnement', 'vente')
+        WHERE r.movement_type = 'reapprovisionnement'
           AND r.cycle_id = ?
         ORDER BY r.id DESC
-        LIMIT 100
       `)
       .all(this.getCurrentInventoryCycleId()) as SupplyHistoryRow[];
 

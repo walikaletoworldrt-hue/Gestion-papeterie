@@ -47,7 +47,7 @@ import {
   DEFAULT_COMPANY_INFO,
   normalizeClientDocumentProfile,
 } from "./company";
-import { displayAuditPlatform, isOfflineAuditPlatform } from "./audit-source";
+import { displayAuditPlatform, isNetworkErrorMessage, isOfflineAuditPlatform } from "./audit-source";
 import {
   assertOrderAcceptsQuote,
   buildOrderFileStoragePath,
@@ -2498,22 +2498,37 @@ async function ensureSuperAdminAccessForInventoryCycle() {
   }
 }
 
-/** Finds the client by name (ignoring case) or creates it. No name means a walk-in customer. */
-async function findOrCreateSupabaseSaleClient(client: ReturnType<typeof getSupabaseClient>, name: string): Promise<number | null> {
-  if (!name) {
-    return null;
+/** Sale sent without a clear answer: sending it again must not count it twice. */
+let unconfirmedSale: { draft: string; uid: string; at: number } | null = null;
+const UNCONFIRMED_SALE_MS = 10 * 60_000;
+
+/** Records the whole sale in one server call: invoice, lines, stock and history together, or nothing. */
+async function recordSupabaseSale(client: ReturnType<typeof getSupabaseClient>, draftKey: string, sale: Record<string, unknown>) {
+  const isRepeat = unconfirmedSale !== null && unconfirmedSale.draft === draftKey && Date.now() - unconfirmedSale.at < UNCONFIRMED_SALE_MS;
+  const uid = isRepeat && unconfirmedSale ? unconfirmedSale.uid : crypto.randomUUID();
+  unconfirmedSale = { draft: draftKey, uid, at: Date.now() };
+
+  const send = () => client.rpc("record_web_sale", { p_sale: { uid, ...sale } });
+  let result = await send();
+  if (result.error && isNetworkErrorMessage(result.error.message)) {
+    // The sale may have been saved just before the cut: the server recognises the same uid.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    result = await send();
+  }
+  if (!result.error) {
+    unconfirmedSale = null;
+    return;
   }
 
-  // ilike treats % and _ as wildcards: escape them so only the exact name matches.
-  const pattern = name.replace(/[\\%_]/g, (char) => `\\${char}`);
-  const existingResult = await client.from("clients").select("id").ilike("name", pattern).order("id", { ascending: true }).limit(1);
-  const existing = ensureData(existingResult.data, existingResult.error) as Array<{ id: number }>;
-  if (existing.length > 0) {
-    return existing[0].id;
+  const message = result.error.message;
+  if (isNetworkErrorMessage(message)) {
+    throw new Error("Internet est coupe. Quand il revient, appuyez de nouveau sur le bouton : la vente ne sera pas comptee deux fois.");
   }
-
-  const insertResult = await client.from("clients").insert({ name }).select("id").single();
-  return (ensureData(insertResult.data, insertResult.error) as { id: number }).id;
+  unconfirmedSale = null;
+  if (/record_web_sale|schema cache|could not find/i.test(message)) {
+    throw new Error("Supabase n'est pas a jour : executez database/supabase-fiabilite-migration.sql dans Supabase > SQL Editor.");
+  }
+  throw new Error(message || "La vente n'a pas pu etre enregistree.");
 }
 
 function findOrCreateWebSaleClient(clients: Client[], name: string): Client | undefined {
@@ -2617,7 +2632,6 @@ export const repository = {
         online: typeof navigator !== "undefined" ? navigator.onLine : true,
         lastSyncedAt: null,
         pendingChanges: 0,
-        cloudHasChanges: false,
       };
     }
 
@@ -2627,7 +2641,6 @@ export const repository = {
       ...localStatus,
       available: Boolean(supabase),
       online: typeof navigator !== "undefined" ? navigator.onLine : true,
-      cloudHasChanges: false,
     };
   },
 
@@ -2676,6 +2689,20 @@ export const repository = {
    */
   async syncDesktopToCloud(_forcePush = false, _selectedBucketKeys?: string[]): Promise<SyncStatus> {
     return runDesktopRowSync({ pullOnly: false });
+  },
+
+  /** Number of the latest change in the cloud (one light request), or null when it is not available. */
+  async getCloudVersion(): Promise<number | null> {
+    if (!window.desktopApi || !supabase) {
+      return null;
+    }
+    const client = await ensureDesktopSupabaseSession();
+    const result = await client.rpc("row_sync_latest_version");
+    if (result.error) {
+      if (isNetworkErrorMessage(result.error.message)) throw new Error(result.error.message);
+      return null;
+    }
+    return Number(result.data);
   },
 
   async pullCloudToDesktop(): Promise<SyncStatus> {
@@ -4150,7 +4177,6 @@ export const repository = {
 
     if (isSupabaseEnabled()) {
       const client = getSupabaseClient();
-      const cycleId = await getCurrentSupabaseInventoryCycleId();
 
       if (draft.items.length === 0 && draft.serviceItems.length === 0) {
         throw new Error("Ajoutez au moins un produit ou un service a la facture.");
@@ -4247,11 +4273,10 @@ export const repository = {
         };
       });
 
-      // Credit checked before taking an invoice number.
       const saleClientName = normalizeSaleClientName(draft.clientName);
+      const profile = await getSupabaseSessionProfile();
       let credit: CreditTerms | null = null;
       if (isCreditSale) {
-        const profile = await getSupabaseSessionProfile();
         if (!canSellOnCredit(profile?.role)) {
           throw new Error("Seuls les administrateurs peuvent vendre a credit.");
         }
@@ -4262,90 +4287,25 @@ export const repository = {
         );
       }
 
-      // The server hands out the number in one step, so two browsers never get the same one.
-      const referenceResult = await client.rpc("next_web_invoice_reference");
-      if (referenceResult.error) {
-        throw new Error(
-          `Impossible d'obtenir un numero de facture web. Verifiez que la migration supabase-row-sync-migration.sql a ete executee. (${referenceResult.error.message})`
-        );
-      }
-      const reference = String(referenceResult.data);
-      const saleClientId =
-        draft.clientName !== undefined
-          ? await findOrCreateSupabaseSaleClient(client, saleClientName)
-          : draft.clientId;
-      if (credit && saleClientId) {
-        // Keep the client's phone to call them about the debt.
-        const phoneResult = await client.from("clients").update({ phone: credit.phone }).eq("id", saleClientId);
-        ensureData(phoneResult.data ?? [], phoneResult.error);
-      }
-      const saleInsertResult = await client
-        .from("sales")
-        .insert({
-          reference,
-          client_id: saleClientId,
-          sold_at: soldAt,
-          total_amount: totalAmount,
-          payment_method: draft.paymentMethod,
-          cycle_id: cycleId,
-          ...(credit ? { amount_paid: credit.amountPaid, due_date: credit.dueDate } : {}),
-        })
-        .select("id")
-        .single();
-      const insertedSale = ensureData(saleInsertResult.data, saleInsertResult.error) as { id: number };
-
-      const saleItemsResult = await client.from("sale_items").insert(
-        saleItemsPayload.map((item) => ({
-          sale_id: insertedSale.id,
-          product_id: item.product_id,
-          quantity: item.quantity,
-          unit_price: item.unit_price,
-          line_total: item.line_total,
-          ...(item.pack_label ? { pack_label: item.pack_label, pack_count: item.pack_count, pack_size: item.pack_size } : {}),
-        }))
-      );
-      ensureData(saleItemsResult.data ?? [], saleItemsResult.error);
-
-      if (saleServiceItemsPayload.length > 0) {
-        const saleServiceItemsResult = await client.from("sale_service_items").insert(
-          saleServiceItemsPayload.map((item) => ({
-            sale_id: insertedSale.id,
-            service_id: item.service_id,
-            quantity: item.quantity,
-            unit_price: item.unit_price,
-            line_total: item.line_total,
-          }))
-        );
-        ensureData(saleServiceItemsResult.data ?? [], saleServiceItemsResult.error);
-      }
-
-      if (saleItemsPayload.length > 0) {
-        const movementsResult = await client.from("stock_movements").insert(
-          saleItemsPayload.map((item) => ({
-            product_id: item.product_id,
-            movement_type: "vente",
-            quantity: -item.quantity,
-            source_table: "sales",
-            source_id: insertedSale.id,
-            movement_date: soldAt,
-            cycle_id: cycleId,
-          }))
-        );
-        ensureData(movementsResult.data ?? [], movementsResult.error);
-      }
-
-      await insertSupabaseAuditLog(client, {
-        action: "create",
-        target_table: "sales",
-        target_id: insertedSale.id,
-        details:
-          `Vente ${reference} avec ${saleItemsPayload.length + saleServiceItemsPayload.length} ligne(s)` +
-          (credit
-            ? ` - a credit pour ${saleClientName} : acompte ${credit.amountPaid} FC, reste ${roundMoney(totalAmount - credit.amountPaid)} FC, a payer avant le ${credit.dueDate}`
-            : ""),
+      await recordSupabaseSale(client, JSON.stringify(draft), {
+        sold_at: soldAt,
+        total_amount: roundMoney(totalAmount),
+        payment_method: draft.paymentMethod,
+        client_name: saleClientName,
+        client_id: draft.clientName === undefined ? draft.clientId : null,
+        client_phone: credit?.phone ?? null,
+        amount_paid: credit?.amountPaid ?? null,
+        due_date: credit?.dueDate ?? null,
+        items: saleItemsPayload,
+        services: saleServiceItemsPayload,
+        details_suffix: credit
+          ? ` - a credit pour ${saleClientName} : acompte ${credit.amountPaid} FC, reste ${roundMoney(totalAmount - credit.amountPaid)} FC, a payer avant le ${credit.dueDate}`
+          : "",
+        actor: { id: profile?.id ?? null, name: profile?.fullName ?? null, username: profile?.username ?? null, device: getWebSourceDeviceLabel() },
       });
 
-      return this.listSales();
+      // The sale is saved: a cut while reading the list must not look like a failed sale.
+      return this.listSales().catch(() => []);
     }
 
     if (draft.items.length === 0 && draft.serviceItems.length === 0) {
@@ -4953,64 +4913,40 @@ export const repository = {
     if (isSupabaseEnabled()) {
       const client = getSupabaseClient();
       const cycleId = await getCurrentSupabaseInventoryCycleId();
-      const movementsResult = await client
-        .from("stock_movements")
-        .select("id, movement_type, quantity, movement_date, source_table, source_id, product_id, product:products(name, supplier, selling_price, purchase_price)")
-        .eq("cycle_id", cycleId)
-        .order("id", { ascending: false })
-        .limit(100);
-      const salesResult = await client
-        .from("sales")
-        .select("id, client_id, client:clients(name)");
-      const replenishmentsResult = await client
-        .from("replenishments")
-        .select("id, lot_number, transport_total")
-        .eq("cycle_id", cycleId);
+      // Every supply of the cycle: totals and lot numbers are read from this list.
+      const [movementsResult, replenishmentsResult] = await Promise.all([
+        fetchAllRows<SupabaseHistoryRow>((from, to) =>
+          client
+            .from("stock_movements")
+            .select("id, movement_type, quantity, movement_date, source_table, source_id, product_id, product:products(name, supplier, selling_price, purchase_price)")
+            .eq("cycle_id", cycleId)
+            .eq("movement_type", "reapprovisionnement")
+            .order("id", { ascending: false })
+            .range(from, to)
+        ),
+        fetchAllRows<SupabaseReplenishmentRow>((from, to) =>
+          client.from("replenishments").select("id, lot_number, transport_total").eq("cycle_id", cycleId).order("id").range(from, to)
+        ),
+      ]);
       const rows = ensureData(movementsResult.data, movementsResult.error) as SupabaseHistoryRow[];
-      const salesRows = ensureData(salesResult.data, salesResult.error) as Array<{
-        id: number;
-        client_id: number | null;
-        client?: { name: string | null } | Array<{ name: string | null }> | null;
-      }>;
       const replenishmentRows = ensureData(replenishmentsResult.data, replenishmentsResult.error) as SupabaseReplenishmentRow[];
-      const salesMap = new Map(salesRows.map((row) => [row.id, row]));
-      // Average price really charged per unit on each sale (a ream is cheaper than 100 sheets).
-      const soldSaleIds = [...new Set(rows.filter((row) => row.movement_type === "vente" && row.source_id).map((row) => Number(row.source_id)))];
-      const soldLinesResult =
-        soldSaleIds.length > 0
-          ? await client.from("sale_items").select("sale_id, product_id, quantity, line_total").in("sale_id", soldSaleIds)
-          : { data: [], error: null };
-      const soldPrice = new Map<string, { units: number; total: number }>();
-      (ensureData(soldLinesResult.data, soldLinesResult.error) as Array<{ sale_id: number; product_id: number; quantity: number; line_total: number }>).forEach((line) => {
-        const key = `${line.sale_id}:${line.product_id}`;
-        const current = soldPrice.get(key) ?? { units: 0, total: 0 };
-        soldPrice.set(key, { units: current.units + Number(line.quantity), total: current.total + Number(line.line_total) });
-      });
       const replenishmentMap = new Map(replenishmentRows.map((row) => [row.id, row]));
 
       return rows.map((row) => {
-        const sale = row.source_table === "sales" && row.source_id ? salesMap.get(row.source_id) : null;
         const replenishment =
           row.source_table === "replenishments" && row.source_id ? replenishmentMap.get(row.source_id) : null;
-        const isSale = row.movement_type === "vente";
         const product = relationFirst(row.product);
-        const saleClient = relationFirst(sale?.client);
-        const charged = isSale ? soldPrice.get(`${row.source_id}:${row.product_id}`) : undefined;
-        const price = isSale
-          ? charged && charged.units > 0
-            ? charged.total / charged.units
-            : Number(product?.selling_price ?? 0)
-          : Number(product?.purchase_price ?? 0);
+        const purchasePrice = Number(product?.purchase_price ?? 0);
 
         return {
           id: row.id,
           date: formatFrenchDate(row.movement_date),
           product: product?.name ?? "Produit",
           quantity: Math.abs(row.quantity),
-          supplier: isSale ? saleClient?.name ?? "Client comptoir" : product?.supplier ?? "",
-          purchasePrice: Number(product?.purchase_price ?? 0),
+          supplier: product?.supplier ?? "",
+          purchasePrice,
           sellingPrice: Number(product?.selling_price ?? 0),
-          amount: Math.abs(row.quantity) * price,
+          amount: Math.abs(row.quantity) * purchasePrice,
           lotNumber: replenishment?.lot_number ?? undefined,
           transportTotal: replenishment?.transport_total ?? undefined,
           movementType: row.movement_type,

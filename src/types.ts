@@ -530,7 +530,6 @@ export type SyncStatus = {
   online: boolean;
   lastSyncedAt: string | null;
   pendingChanges: number;
-  cloudHasChanges?: boolean;
 };
 
 export type SyncConflictBucket = {
