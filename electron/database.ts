@@ -4,6 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import Database from "better-sqlite3";
 import { net, safeStorage } from "electron";
+import { exportFullBackup, restoreFullBackup, type FullBackup } from "./full-backup";
 import {
   applyRemoteChanges,
   collectLocalChanges,
@@ -2992,6 +2993,22 @@ export class LocalDatabase {
       .run(timestamp, new Date().toISOString());
   }
 
+  getBackupIdentity() {
+    const { deviceCode, deviceId } = getRowSyncDeviceState(this.db);
+    return { deviceCode, deviceId };
+  }
+
+  exportFullBackup(): FullBackup {
+    return exportFullBackup(this.db);
+  }
+
+  /** The person logs in again afterwards: the accounts are those of the backup. */
+  restoreFullBackup(backup: FullBackup) {
+    this.requireRestoreAccess();
+    restoreFullBackup(this.db, backup);
+    this.sessionUserId = null;
+  }
+
   /** Manual backups: super admin and administrators (automatic backups at startup need no user). */
   requireBackupAccess() {
     const actor = this.requireAuthenticatedUser();
@@ -3001,8 +3018,8 @@ export class LocalDatabase {
   }
 
   /** Restoring replaces every piece of data on this PC: super admin only. */
-  requireRestoreAccess() {
-    this.requireSuperAdminAccess("Seul le super administrateur peut restaurer une sauvegarde.");
+  requireRestoreAccess(message = "Seul le super administrateur peut restaurer une sauvegarde.") {
+    this.requireSuperAdminAccess(message);
   }
 
   private requireSuperAdminAccess(message = "Seul le super administrateur peut effectuer cette action.") {

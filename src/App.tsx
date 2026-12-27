@@ -8,6 +8,8 @@ import { SaleCancelPanel } from "./components/SaleCancelPanel";
 import { canCancelSales } from "./lib/sale-cancel";
 import { ReportPeriodModal } from "./components/ReportPeriodModal";
 import { Icon } from "./components/icons";
+import { BackupFolderPanel } from "./components/BackupFolderPanel";
+import { backupAlert } from "./lib/backup-folder";
 import { DocumentMarksPanel } from "./components/DocumentMarksPanel";
 import { PurchaseOrdersTab } from "./components/PurchaseOrdersTab";
 import { ProformasTab } from "./components/ProformasTab";
@@ -30,6 +32,7 @@ import { describePack, hasPack, saleLineDisplay, unitsRequestedByProduct } from 
 import { CREDIT_PAYMENT_METHOD, canSellOnCredit, formatDayFr, isDebtOverdue, paymentMethodLabel, roundMoney } from "./lib/credit";
 import { COMPANY_ID_NAT, COMPANY_LEGAL_LINE, COMPANY_NAME, COMPANY_RCCM, describeCompanyInfoChanges } from "./lib/company";
 import type {
+  BackupFolderStatus,
   DebtPayment,
   ActivityHistoryItem,
   AppUser,
@@ -1038,6 +1041,7 @@ export default function App() {
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
   const [proformas, setProformas] = useState<Proforma[]>([]);
   const [clientProfiles, setClientProfiles] = useState<ClientDocumentProfile[]>([]);
+  const [backupFolder, setBackupFolder] = useState<BackupFolderStatus | null>(null);
   const [documentMarks, setDocumentMarks] = useState<DocumentMarks>(NO_DOCUMENT_MARKS);
   // Off at each start: signing a document stays a choice.
   const [signDocuments, setSignDocuments] = useState(false);
@@ -1177,6 +1181,8 @@ export default function App() {
   const suggestedProductCode = buildNextProductCode(currentDraftCategory, products);
   const isSuperAdmin = currentUser?.role === "Super admin";
   const isAdministrator = currentUser?.role === "Administrateur";
+  const watchesBackups = repository.isDesktop && (isSuperAdmin || isAdministrator);
+  const backupWarning = watchesBackups ? backupAlert(backupFolder) : null;
   const canViewReplenishmentAmounts = isSuperAdmin;
   const canManageUsers = isSuperAdmin;
   const canManageInventory = isSuperAdmin || isAdministrator;
@@ -1335,6 +1341,23 @@ export default function App() {
   }, [stockWeeklyLaborCost]);
 
   /** `quiet` keeps the figures on screen while they are refreshed in the background. */
+  useEffect(() => {
+    setBackupFolder(null);
+    if (!watchesBackups) return;
+    let active = true;
+    const refresh = () =>
+      repository.getBackupFolderStatus().then(
+        (status) => active && setBackupFolder(status),
+        () => undefined
+      );
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 10 * 60_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [watchesBackups, currentUser?.id]);
+
   async function loadData(options: { quiet?: boolean } = {}) {
     if (!options.quiet) {
       setLoading(true);
@@ -2723,19 +2746,9 @@ export default function App() {
         return;
       }
 
-      await loadData();
-      const restoredUser = currentUser ? await repository.restoreUserSession(currentUser.id) : null;
-      if (currentUser) {
-        setCurrentUser(restoredUser);
-        if (!restoredUser) {
-          window.sessionStorage.removeItem(sessionStorageKey);
-        }
-      }
-      const nextStatus = await repository.getSyncStatus();
-      setSyncStatus(nextStatus);
-      const message = `Restauration terminee: ${result}`;
-      setUserMessage(message);
-      showToast("success", message);
+      // The accounts are now those of the backup: the person logs in again.
+      await handleLogout();
+      showToast("success", "Sauvegarde remise en place. Reconnectez-vous, puis cliquez sur Synchroniser.");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Impossible de restaurer cette sauvegarde.";
       setUserError(message);
@@ -4046,6 +4059,17 @@ export default function App() {
       </header>
 
       <main className="content">
+        {activeTab === "dashboard" && backupWarning ? (
+          <p className="debt-alert backup-alert">
+            <span>{backupWarning}</span>
+            {isSuperAdmin ? (
+              <button className="ghost-btn" type="button" onClick={() => setActiveTab("utilisateurs")}>
+                {backupFolder?.folder ? "Voir" : "Choisir un dossier"}
+              </button>
+            ) : null}
+          </p>
+        ) : null}
+
         {activeTab === "dashboard" && (
           <DashboardTab
             userName={currentUser?.fullName ?? ""}
@@ -5220,6 +5244,10 @@ export default function App() {
           </section>
         )}
 
+        {activeTab === "utilisateurs" && isSuperAdmin && repository.isDesktop && (
+          <BackupFolderPanel status={backupFolder} onStatusChange={setBackupFolder} showToast={showToast} />
+        )}
+
         {activeTab === "utilisateurs" && isSuperAdmin && (
           <DocumentMarksPanel marks={documentMarks} onMarksChange={setDocumentMarks} showToast={showToast} askConfirmation={askConfirmation} />
         )}
@@ -5257,7 +5285,7 @@ export default function App() {
                     askConfirmation({
                       title: "Restaurer une sauvegarde complete",
                       message:
-                        "Les donnees actuelles du poste seront remplacees par celles de la sauvegarde choisie. Utilisez cette action seulement pour recuperer ou migrer un poste.",
+                        "Les donnees de ce PC seront remplacees par celles de la sauvegarde choisie. Ce qui n'a pas encore ete synchronise depuis cette sauvegarde sera perdu sur ce PC. Vous devrez ensuite vous reconnecter.",
                       actionLabel: "Restaurer la sauvegarde",
                       tone: "danger",
                       onConfirm: () => handleRestoreBackup(),

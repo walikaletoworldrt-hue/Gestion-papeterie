@@ -71,6 +71,7 @@ import {
   validatePurchaseOrderReceipt,
 } from "./purchase-orders";
 import type {
+  BackupFolderStatus,
   DebtPayment,
   DebtPaymentDraft,
   SaleCancellation,
@@ -2007,67 +2008,6 @@ function buildSyncBucketsFromAuditLogs(
   return {
     buckets,
     latestChangedAt,
-  };
-}
-
-async function getCloudSnapshot(): Promise<SyncSnapshot> {
-  const client = getSupabaseClient();
-  const [
-    users,
-    products,
-    services,
-    cybercafeTariffs,
-    clients,
-    expenses,
-    initialStocks,
-    replenishments,
-    sales,
-    saleItems,
-    saleServiceItems,
-    cybercafeSales,
-    mikhmonSales,
-    stockMovements,
-    auditLogs,
-    invoiceSequences,
-    inventoryCycles,
-  ] = await Promise.all([
-    client.from("users").select("id, auth_user_id, full_name, username, email, password_hash, role, active, created_at, last_login_at").order("id", { ascending: true }),
-    client.from("products").select("id, code, name, category, purchase_price, selling_price, unit, alert_threshold, supplier, created_at, updated_at").order("id", { ascending: true }),
-    client.from("services").select("id, name, category, unit_price, description, active, created_at, updated_at").order("id", { ascending: true }),
-    client.from("cybercafe_tariffs").select("id, name, unit_price, active, created_at, updated_at").order("id", { ascending: true }),
-    client.from("clients").select("id, name, phone, address, email, created_at").order("id", { ascending: true }),
-    client.from("expenses").select("id, detail, nature, amount, expense_date, user_id, approved_by, purpose").order("id", { ascending: true }),
-    client.from("initial_stocks").select("id, product_id, quantity, purchase_price, stock_date, cycle_id, user_id, note").order("id", { ascending: true }),
-    client.from("replenishments").select("id, product_id, quantity, purchase_price, supplier, lot_number, transport_total, replenished_at, cycle_id, user_id, note").order("id", { ascending: true }),
-    client.from("sales").select("id, reference, client_id, sold_at, total_amount, payment_method, cycle_id, user_id").order("id", { ascending: true }),
-    client.from("sale_items").select("id, sale_id, product_id, quantity, unit_price, line_total").order("id", { ascending: true }),
-    client.from("sale_service_items").select("id, sale_id, service_id, quantity, unit_price, line_total").order("id", { ascending: true }),
-    client.from("cybercafe_sales").select("id, tariff_id, quantity, unit_price, total_amount, sold_at, payment_method, note, user_id").order("id", { ascending: true }),
-    client.from("mikhmon_sales").select("id, sold_at, username, profile, comment, amount, source_key, source_file, imported_at, user_id").order("id", { ascending: true }),
-    client.from("stock_movements").select("id, product_id, movement_type, quantity, source_table, source_id, movement_date, cycle_id, user_id").order("id", { ascending: true }),
-    client.from("audit_logs").select("id, user_id, action, target_table, target_id, details, actor_name, actor_username, source_device, source_platform, created_at").order("id", { ascending: true }),
-    client.from("invoice_sequences").select("id, current_year, series_index, next_number, updated_at").order("id", { ascending: true }),
-    client.from("inventory_cycles").select("id, label, started_at, user_id").order("id", { ascending: true }),
-  ]);
-
-  return {
-    users: ensureData(users.data, users.error) as Array<Record<string, unknown>>,
-    products: ensureData(products.data, products.error) as Array<Record<string, unknown>>,
-    services: ensureData(services.data, services.error) as Array<Record<string, unknown>>,
-    cybercafeTariffs: ensureData(cybercafeTariffs.data, cybercafeTariffs.error) as Array<Record<string, unknown>>,
-    clients: ensureData(clients.data, clients.error) as Array<Record<string, unknown>>,
-    expenses: ensureData(expenses.data, expenses.error) as Array<Record<string, unknown>>,
-    initialStocks: ensureData(initialStocks.data, initialStocks.error) as Array<Record<string, unknown>>,
-    replenishments: ensureData(replenishments.data, replenishments.error) as Array<Record<string, unknown>>,
-    sales: ensureData(sales.data, sales.error) as Array<Record<string, unknown>>,
-    saleItems: ensureData(saleItems.data, saleItems.error) as Array<Record<string, unknown>>,
-    saleServiceItems: ensureData(saleServiceItems.data, saleServiceItems.error) as Array<Record<string, unknown>>,
-    cybercafeSales: ensureData(cybercafeSales.data, cybercafeSales.error) as Array<Record<string, unknown>>,
-    mikhmonSales: ensureData(mikhmonSales.data, mikhmonSales.error) as Array<Record<string, unknown>>,
-    stockMovements: ensureData(stockMovements.data, stockMovements.error) as Array<Record<string, unknown>>,
-    auditLogs: ensureData(auditLogs.data, auditLogs.error) as Array<Record<string, unknown>>,
-    invoiceSequences: ensureData(invoiceSequences.data, invoiceSequences.error) as Array<Record<string, unknown>>,
-    inventoryCycles: ensureData(inventoryCycles.data, inventoryCycles.error) as Array<Record<string, unknown>>,
   };
 }
 
@@ -4090,10 +4030,22 @@ export const repository = {
 
   async restoreBackup(): Promise<string | null> {
     if (window.desktopApi) {
-      return window.desktopApi.restoreBackup();
+      return window.desktopApi.restoreBackup(hasSupabaseConfig);
     }
 
     return null;
+  },
+
+  async getBackupFolderStatus(): Promise<BackupFolderStatus | null> {
+    return window.desktopApi ? window.desktopApi.getBackupFolderStatus() : null;
+  },
+
+  async chooseBackupFolder(): Promise<BackupFolderStatus | null> {
+    return window.desktopApi ? window.desktopApi.chooseBackupFolder() : null;
+  },
+
+  async copyToBackupFolder(): Promise<BackupFolderStatus | null> {
+    return window.desktopApi ? window.desktopApi.copyToBackupFolder() : null;
   },
 
   async exportReplenishmentTemplateCsv(): Promise<string | null> {
@@ -5381,19 +5333,14 @@ export const repository = {
           password: provisionedUser.password,
         });
 
-        if (previousLocalStatus.pendingChanges === 0) {
-          const syncedAt = (await getCloudLastChangeAt()) ?? new Date().toISOString();
-
-          if (cloudAlreadyAhead) {
-            const cloudSnapshot = await getCloudSnapshot();
-            await window.desktopApi.importSyncSnapshot(cloudSnapshot);
-          }
-
-          await window.desktopApi.markSyncComplete(syncedAt);
+        // News in the cloud arrive with the next sync. Replacing all the rows here would give them a new identity,
+        // and the next sync would then count every stock and sale twice.
+        if (previousLocalStatus.pendingChanges === 0 && !cloudAlreadyAhead) {
+          await window.desktopApi.markSyncComplete((await getCloudLastChangeAt()) ?? new Date().toISOString());
         }
 
         return {
-          users: previousLocalStatus.pendingChanges === 0 && cloudAlreadyAhead ? await window.desktopApi.listUsers() : linkedUsers,
+          users: linkedUsers,
           notice: "Utilisateur ajoute localement et compte web prepare pour les autres postes.",
         };
       } catch (error) {

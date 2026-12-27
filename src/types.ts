@@ -589,6 +589,13 @@ export type SyncSnapshot = {
   clientDocumentProfiles?: Array<Record<string, unknown>>;
 };
 
+/** Daily copy of this PC's data in a MEGA or OneDrive folder. */
+export type BackupFolderStatus = {
+  folder: string | null;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+};
+
 /** Price offer for a client: never linked to the sales or the stock. */
 export type ProformaItem = {
   id: number;
@@ -769,5 +776,10 @@ export type DesktopApi = {
   markSyncComplete: (syncedAt?: string | null) => Promise<void>;
   markSyncBucketsComplete: (tables: string[], syncedAt?: string | null) => Promise<void>;
   createBackup: () => Promise<string | null>;
-  restoreBackup: () => Promise<string | null>;
+  /** cloudConfigured: old backups without sync identity would then double every stock. */
+  restoreBackup: (cloudConfigured: boolean) => Promise<string | null>;
+  getBackupFolderStatus: () => Promise<BackupFolderStatus>;
+  /** Null when the choice was cancelled. */
+  chooseBackupFolder: () => Promise<BackupFolderStatus | null>;
+  copyToBackupFolder: () => Promise<BackupFolderStatus>;
 };

@@ -176,5 +176,8 @@ contextBridge.exposeInMainWorld("desktopApi", {
   markSyncBucketsComplete: (tables: string[], syncedAt?: string | null): Promise<void> =>
     invoke("sync:complete-buckets", tables, syncedAt),
   createBackup: (): Promise<string | null> => invoke("backup:create"),
-  restoreBackup: (): Promise<string | null> => invoke("backup:restore"),
+  restoreBackup: (cloudConfigured: boolean): Promise<string | null> => invoke("backup:restore", cloudConfigured),
+  getBackupFolderStatus: () => invoke("backup:folder-status"),
+  chooseBackupFolder: () => invoke("backup:folder-choose"),
+  copyToBackupFolder: () => invoke("backup:folder-copy"),
 });

@@ -2,10 +2,21 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { LocalDatabase } from "./database";
+import type { FullBackup } from "./full-backup";
+import {
+  copyToBackupFolder,
+  BACKUP_SUBFOLDER,
+  decodeBackup,
+  readBackupFolderSettings,
+  saveBackupFolderSettings,
+  suggestBackupFolder,
+  useBackupFolder,
+  type BackupFolderSettings,
+} from "./backup-folder";
 import { buildInvoiceHtml } from "./invoice-template";
 import { COMPANY_NAME } from "../src/lib/company";
 import { normalizeWhatsappNumber, whatsappUrl } from "../src/lib/whatsapp";
-import type { ClientDocumentProfileDraft, DocumentCurrency, DocumentMarkKind, ProformaDraft, SyncSnapshot } from "../src/types";
+import type { BackupFolderStatus, ClientDocumentProfileDraft, DocumentCurrency, DocumentMarkKind, ProformaDraft, SyncSnapshot } from "../src/types";
 import type { RowSyncPulledChanges, RowSyncPushedRow } from "../src/lib/row-sync-schema";
 import type {
   ClientDraft,
@@ -37,7 +48,9 @@ const RECEIPT_PAGE_WIDTH_MICRONS = 80000;
 let database: LocalDatabase;
 let mainWindow: BrowserWindow | null = null;
 let isQuitting = false;
-const BACKUP_SCHEMA_VERSION = 1;
+// 1: rows without sync identity (up to 1.11). 2: complete rows, safe to sync after a restore.
+const BACKUP_SCHEMA_VERSION = 2;
+const FOLDER_COPY_EVERY_MS = 2 * 60 * 60_000;
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
@@ -325,7 +338,16 @@ function registerIpc() {
   ipcMain.handle("replenishments:history-export", async () => exportReplenishmentHistoryCsv());
   ipcMain.handle("replenishments:import", async () => importReplenishmentCsv());
   ipcMain.handle("backup:create", async () => createManualBackup());
-  ipcMain.handle("backup:restore", async () => restoreBackupFromDialog());
+  ipcMain.handle("backup:restore", async (_event, cloudConfigured: boolean) => restoreBackupFromDialog(cloudConfigured !== false));
+  ipcMain.handle("backup:folder-status", () => {
+    database.requireBackupAccess();
+    return folderStatus(readBackupFolderSettings(backupFolderSettingsFile()));
+  });
+  ipcMain.handle("backup:folder-choose", async () => chooseBackupFolder());
+  ipcMain.handle("backup:folder-copy", () => {
+    database.requireBackupAccess();
+    return folderStatus(runFolderBackup());
+  });
 }
 
 type BackupPayload = {
@@ -334,8 +356,60 @@ type BackupPayload = {
   createdAt: string;
   appVersion: string;
   lastSyncedAt: string | null;
-  snapshot: SyncSnapshot;
+  /** Version 1 only. */
+  snapshot?: SyncSnapshot;
+  data?: FullBackup;
 };
+
+function backupFolderSettingsFile() {
+  return path.join(app.getPath("userData"), "backup-folder.json");
+}
+
+function folderStatus({ folder, lastSuccessAt, lastError }: BackupFolderSettings): BackupFolderStatus {
+  return { folder, lastSuccessAt, lastError };
+}
+
+/** Never throws: a folder problem must not stop the application. The error is kept and shown. */
+function runFolderBackup(): BackupFolderSettings {
+  const settings = readBackupFolderSettings(backupFolderSettingsFile());
+  if (!settings.folder) return settings;
+  try {
+    const { data, ...header } = buildBackupPayload();
+    const next = copyToBackupFolder(settings, {
+      ...database.getBackupIdentity(),
+      data,
+      build: (dataJson) => `${JSON.stringify(header).slice(0, -1)},"data":${dataJson}}`,
+    });
+    saveBackupFolderSettings(backupFolderSettingsFile(), next);
+    return next;
+  } catch (error) {
+    console.error("Folder backup failed", error);
+    return { ...settings, lastError: error instanceof Error ? error.message : "Copie impossible." };
+  }
+}
+
+async function chooseBackupFolder(): Promise<BackupFolderStatus | null> {
+  database.requireRestoreAccess("Seul le super administrateur peut choisir le dossier des copies.");
+  const current = readBackupFolderSettings(backupFolderSettingsFile()).folder;
+  const options: Electron.OpenDialogOptions = {
+    title: "Choisir le dossier MEGA ou OneDrive",
+    buttonLabel: "Choisir ce dossier",
+    defaultPath:
+      current ?? suggestBackupFolder(app.getPath("home"), app.getPath("documents"), process.env.OneDrive) ?? app.getPath("documents"),
+    properties: ["openDirectory", "createDirectory"],
+  };
+  const owner = mainWindow ?? BrowserWindow.getFocusedWindow() ?? null;
+  const result = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options);
+  if (result.canceled || result.filePaths.length === 0) return null;
+
+  // The person may have been logged out while the window was open.
+  database.requireRestoreAccess("Seul le super administrateur peut choisir le dossier des copies.");
+  // Choosing the folder made by the application itself: use its parent, not a folder inside it.
+  const chosen = result.filePaths[0];
+  const folder = path.basename(chosen) === BACKUP_SUBFOLDER ? path.dirname(chosen) : chosen;
+  if (folder !== current) saveBackupFolderSettings(backupFolderSettingsFile(), useBackupFolder(folder));
+  return folderStatus(runFolderBackup());
+}
 
 function getBackupRootDir() {
   return path.join(app.getPath("documents"), "Walikale Papeterie", "Backups");
@@ -355,14 +429,19 @@ function buildBackupPayload(): BackupPayload {
     createdAt: new Date().toISOString(),
     appVersion: app.getVersion(),
     lastSyncedAt: status.lastSyncedAt,
-    snapshot: database.exportSyncSnapshot(),
+    data: database.exportFullBackup(),
   };
 }
 
 async function writeBackupFile(targetPath: string) {
   const payload = buildBackupPayload();
-  await fs.writeFile(targetPath, JSON.stringify(payload, null, 2), "utf-8");
+  await fs.writeFile(targetPath, JSON.stringify(payload), "utf-8");
   return targetPath;
+}
+
+/** The date at the end of the name, whatever the reason of the backup. */
+function backupTime(fileName: string) {
+  return /\d{4}-\d{2}-\d{2}T[\d-]+Z/.exec(fileName)?.[0] ?? "";
 }
 
 async function pruneOldAutomaticBackups(limit = 15) {
@@ -371,13 +450,13 @@ async function pruneOldAutomaticBackups(limit = 15) {
   const files = entries
     .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
     .map((entry) => entry.name)
-    .sort((left, right) => right.localeCompare(left, "en"));
+    .sort((left, right) => backupTime(right).localeCompare(backupTime(left), "en"));
 
   const overflow = files.slice(limit);
   await Promise.all(overflow.map((file) => fs.unlink(path.join(autoDir, file)).catch(() => {})));
 }
 
-async function createAutomaticBackup(reason: "startup" | "before-update") {
+async function createAutomaticBackup(reason: "startup" | "before-restore") {
   const autoDir = await ensureBackupDir("Auto");
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
   const targetPath = path.join(autoDir, `walikale-auto-${reason}-${timestamp}.json`);
@@ -411,22 +490,24 @@ async function createManualBackup() {
   return writeBackupFile(result.filePath);
 }
 
-async function restoreBackupFromDialog() {
+async function restoreBackupFromDialog(cloudConfigured: boolean) {
   database.requireRestoreAccess();
-  const backupDir = await ensureBackupDir("Manual");
+  const copies = path.join(readBackupFolderSettings(backupFolderSettingsFile()).folder ?? "", BACKUP_SUBFOLDER);
+  const hasCopies = path.isAbsolute(copies) && (await fs.stat(copies).then((stat) => stat.isDirectory(), () => false));
+  const backupDir = hasCopies ? copies : await ensureBackupDir("Manual");
   const dialogOwner = mainWindow ?? BrowserWindow.getFocusedWindow() ?? null;
   const result = dialogOwner
     ? await dialog.showOpenDialog(dialogOwner, {
         title: `Restaurer une sauvegarde ${COMPANY_NAME}`,
         defaultPath: backupDir,
         properties: ["openFile"],
-        filters: [{ name: "Sauvegarde Walikale", extensions: ["json"] }],
+        filters: [{ name: "Sauvegarde Walikale", extensions: ["json", "gz"] }],
       })
     : await dialog.showOpenDialog({
         title: `Restaurer une sauvegarde ${COMPANY_NAME}`,
         defaultPath: backupDir,
         properties: ["openFile"],
-        filters: [{ name: "Sauvegarde Walikale", extensions: ["json"] }],
+        filters: [{ name: "Sauvegarde Walikale", extensions: ["json", "gz"] }],
       });
 
   if (result.canceled || result.filePaths.length === 0) {
@@ -434,14 +515,36 @@ async function restoreBackupFromDialog() {
   }
 
   const filePath = result.filePaths[0];
-  const raw = await fs.readFile(filePath, "utf-8");
-  const payload = JSON.parse(raw) as Partial<BackupPayload>;
-
-  if (payload.app !== "walikale-papeterie" || !payload.snapshot) {
-    throw new Error(`Ce fichier n'est pas une sauvegarde valide de ${COMPANY_NAME}.`);
+  const content = await fs.readFile(filePath);
+  let payload: Partial<BackupPayload>;
+  try {
+    payload = JSON.parse(decodeBackup(content)) as Partial<BackupPayload>;
+  } catch {
+    throw new Error("Ce fichier est abime ou n'est pas une sauvegarde. Rien n'a ete change.");
   }
 
-  database.importSyncSnapshot(payload.snapshot);
+  if (payload.app !== "walikale-papeterie" || (!payload.snapshot && !payload.data)) {
+    throw new Error(`Ce fichier n'est pas une sauvegarde valide de ${COMPANY_NAME}.`);
+  }
+  if (Number(payload.schemaVersion) > BACKUP_SCHEMA_VERSION) {
+    throw new Error("Cette sauvegarde vient d'une version plus recente. Installez d'abord la derniere version de l'application.");
+  }
+  if (!payload.data && cloudConfigured) {
+    throw new Error(
+      "Cette ancienne sauvegarde ferait compter le stock et les ventes en double. Rien n'a ete change. Choisissez une sauvegarde plus recente, ou utilisez Synchroniser."
+    );
+  }
+
+  // The person may have been logged out while the window was open.
+  database.requireRestoreAccess();
+  // The present data are kept too: a wrong choice can be repaired.
+  await createAutomaticBackup("before-restore");
+  if (payload.data) {
+    database.restoreFullBackup(payload.data);
+  } else {
+    database.importSyncSnapshot(payload.snapshot as SyncSnapshot);
+    database.logoutUser();
+  }
   database.markSyncComplete(payload.lastSyncedAt ?? undefined);
   return filePath;
 }
@@ -728,6 +831,8 @@ app.whenReady()
       console.error("Automatic backup failed", error);
     });
     createWindow();
+    runFolderBackup();
+    setInterval(runFolderBackup, FOLDER_COPY_EVERY_MS);
   })
   .catch((error) => {
     console.error("Application startup failed", error);
@@ -739,6 +844,8 @@ app.whenReady()
   });
 
 app.on("before-quit", () => {
+  // The sales made since the last copy.
+  if (!isQuitting && database) runFolderBackup();
   isQuitting = true;
   closeAllWindows();
 });

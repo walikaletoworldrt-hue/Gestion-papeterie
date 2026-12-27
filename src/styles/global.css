@@ -3978,3 +3978,26 @@ button.status-chip {
   margin-right: auto;
   font-size: 0.85rem;
 }
+
+.backup-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.backup-alert .ghost-btn {
+  flex-shrink: 0;
+}
+
+.backup-folder-path {
+  display: grid;
+  gap: 0.2rem;
+  margin: 0 0 0.6rem;
+  overflow-wrap: anywhere;
+}
+
+.backup-folder-last {
+  margin: 0 0 0.8rem;
+  color: #58708f;
+}
