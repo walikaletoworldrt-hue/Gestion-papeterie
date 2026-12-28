@@ -103,7 +103,7 @@ export const ROW_SYNC_SCHEMA: RowSyncTableSchema[] = [
   },
   {
     table: "purchase_orders",
-    columns: ["reference", "supplier", "status", "note", "created_at", "sent_at", "received_at", "receipts_count", "quoted_at", "quote_note"],
+    columns: ["reference", "supplier", "status", "note", "created_at", "sent_at", "received_at", "receipts_count", "quoted_at", "quote_note", "quote_usd_rate"],
     references: { user_id: "users" },
     naturalKeys: ["reference"],
   },

@@ -1,4 +1,5 @@
 import { FormEvent, useMemo, useState } from "react";
+import { formatMoney, rateText } from "../lib/currency";
 import { repository } from "../lib/repository";
 import {
   buildPurchaseOrderHtml,
@@ -6,6 +7,8 @@ import {
   formatOrderDate,
   formatOrderQuantity,
   formatPrice,
+  formatUsdPrice,
+  francsToGivenUsd,
   givenPrice,
   OPEN_PURCHASE_ORDER_STATUSES,
   orderedUnits,
@@ -13,6 +16,7 @@ import {
   priceSizeLabel,
   PURCHASE_ORDER_STATUS_LABELS,
   quotedLineTotal,
+  quotedLineTotalUsd,
   quoteSummary,
   remainingQuantity,
   suggestOrderQuantity,
@@ -425,12 +429,12 @@ export function PurchaseOrdersTab({
     });
   }
 
-  function renderGivenPrice(item: PurchaseOrder["items"][number]) {
+  function renderGivenPrice(item: PurchaseOrder["items"][number], usdRate: number | null) {
     const given = givenPrice(item);
     if (!given) return "-";
     return (
       <>
-        {formatPrice(given.price)}
+        {usdRate ? formatUsdPrice(francsToGivenUsd(given.price, usdRate)) : formatPrice(given.price)}
         <small className="orders-muted">par {priceSizeLabel(item, given.size)}</small>
       </>
     );
@@ -441,7 +445,8 @@ export function PurchaseOrdersTab({
     if (summary.pricedCount === 0) return "-";
     return (
       <>
-        {formatPrice(summary.total)}
+        {summary.totalUsd !== null ? formatMoney(summary.totalUsd, "USD") : formatPrice(summary.total)}
+        {summary.totalUsd !== null ? <small className="orders-muted">= {formatPrice(summary.total)}</small> : null}
         {summary.pricedCount < summary.itemCount ? (
           <small className="orders-muted">
             {summary.pricedCount}/{summary.itemCount} prix
@@ -856,6 +861,7 @@ export function PurchaseOrdersTab({
           {detailOrder.quotedAt ? (
             <p className="orders-help">
               Prix recus le {formatOrderDate(detailOrder.quotedAt)}
+              {detailOrder.quoteUsdRate ? ` - ${rateText(detailOrder.quoteUsdRate)}` : ""}
               {detailOrder.quoteNote ? ` - ${detailOrder.quoteNote}` : ""}
             </p>
           ) : null}
@@ -888,8 +894,8 @@ export function PurchaseOrdersTab({
                           ? formatOrderQuantity(item, remainingQuantity(item))
                           : "Complet"}
                     </td>
-                    {detailPriced ? <td>{renderGivenPrice(item)}</td> : null}
-                    {detailPriced ? <td>{item.quotedPrice === null ? "-" : formatPrice(quotedLineTotal(item))}</td> : null}
+                    {detailPriced ? <td>{renderGivenPrice(item, detailOrder.quoteUsdRate)}</td> : null}
+                    {detailPriced ? <td>{item.quotedPrice === null ? "-" : detailOrder.quoteUsdRate ? formatMoney(quotedLineTotalUsd(item, detailOrder.quoteUsdRate), "USD") : formatPrice(quotedLineTotal(item))}</td> : null}
                     <td>{item.note || "-"}</td>
                   </tr>
                 ))}
@@ -1157,7 +1163,7 @@ export function PurchaseOrdersTab({
                     <th>Commande</th>
                     <th>Deja recu</th>
                     <th>Recu maintenant</th>
-                    {isSuperAdmin ? <th>Prix d'achat (par unite commandee)</th> : null}
+                    {isSuperAdmin ? <th>Prix d'achat en FC (par unite commandee)</th> : null}
                   </tr>
                 </thead>
                 <tbody>
@@ -1205,6 +1211,9 @@ export function PurchaseOrdersTab({
                               }
                               aria-label={`Prix d'achat de ${item.itemName}`}
                             />
+                            {receipt.order.quoteUsdRate && item.quotedPrice !== null ? (
+                              <small className="orders-muted">Prix recu : {formatUsdPrice(francsToGivenUsd(item.quotedPrice, receipt.order.quoteUsdRate))}</small>
+                            ) : null}
                           </td>
                         ) : null}
                       </tr>
@@ -1215,7 +1224,7 @@ export function PurchaseOrdersTab({
             </div>
             {isSuperAdmin && receipt.order.quotedAt ? (
               <p className="orders-help">
-                Les prix recus le {formatOrderDate(receipt.order.quotedAt)} sont deja remplis. A l'enregistrement, ils deviennent vos prix d'achat.
+                Les prix recus le {formatOrderDate(receipt.order.quotedAt)} sont deja remplis{receipt.order.quoteUsdRate ? `, convertis en francs (${rateText(receipt.order.quoteUsdRate)})` : ""}. A l'enregistrement, ils deviennent vos prix d'achat.
               </p>
             ) : null}
             {!isSuperAdmin ? <p className="orders-help">Le prix d'achat reste celui fixe par le super administrateur.</p> : null}

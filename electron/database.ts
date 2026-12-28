@@ -54,7 +54,7 @@ import {
   buildOrderFileStoragePath,
   buildPurchaseOrderReference,
   canManagePurchaseOrders,
-  formatPrice,
+  quoteTotalText,
   isOrderFileStoragePath,
   keptQuotedPrice,
   validateOrderFile,
@@ -291,6 +291,7 @@ type PurchaseOrderRow = {
   receipts_count: number | null;
   quoted_at: string | null;
   quote_note: string | null;
+  quote_usd_rate: number | null;
   user_name: string | null;
 };
 
@@ -1307,6 +1308,7 @@ export class LocalDatabase {
     const missingColumns = [
       ["purchase_orders", "quoted_at", "TEXT"],
       ["purchase_orders", "quote_note", "TEXT"],
+      ["purchase_orders", "quote_usd_rate", "REAL"],
       ["purchase_order_items", "quoted_price", "REAL"],
       ["purchase_order_items", "quoted_lot_price", "REAL"],
       ["purchase_order_items", "quoted_lot_size", "INTEGER"],
@@ -2184,7 +2186,7 @@ export class LocalDatabase {
     const orders = this.db
       .prepare(`
         SELECT po.id, po.reference, po.supplier, po.status, po.note, po.created_at, po.sent_at, po.received_at,
-               po.receipts_count, po.quoted_at, po.quote_note, u.full_name AS user_name
+               po.receipts_count, po.quoted_at, po.quote_note, po.quote_usd_rate, u.full_name AS user_name
         FROM purchase_orders po
         LEFT JOIN users u ON u.id = po.user_id
         ORDER BY datetime(po.created_at) DESC, po.id DESC
@@ -2228,6 +2230,7 @@ export class LocalDatabase {
       userName: order.user_name ?? "",
       quotedAt: order.quoted_at,
       quoteNote: order.quote_note ?? "",
+      quoteUsdRate: order.quote_usd_rate ? Number(order.quote_usd_rate) : null,
       files: (filesByOrder.get(order.id) ?? []).map((file) => ({
         id: file.id,
         fileName: file.file_name,
@@ -2437,15 +2440,15 @@ export class LocalDatabase {
         )
         .forEach((line) => updateItem.run(line.quotedPrice, line.quotedLotPrice, line.quotedLotSize, line.item.id));
       this.db
-        .prepare("UPDATE purchase_orders SET quoted_at = ?, quote_note = ? WHERE id = ?")
-        .run(quote.quotedAt, quote.note || null, order.id);
+        .prepare("UPDATE purchase_orders SET quoted_at = ?, quote_note = ?, quote_usd_rate = ? WHERE id = ?")
+        .run(quote.quotedAt, quote.note || null, quote.usdRate, order.id);
       this.logAction(
         this.getActorUserId(),
         "update",
         "purchase_orders",
         order.id,
         quote.pricedCount > 0
-          ? `Prix du bon ${order.reference} (${order.supplier}) : ${quote.pricedCount}/${order.items.length} article(s), total ${formatPrice(quote.total)}`
+          ? `Prix du bon ${order.reference} (${order.supplier}) : ${quote.pricedCount}/${order.items.length} article(s), total ${quoteTotalText(quote)}`
           : `Prix retires du bon ${order.reference} (${order.supplier})`
       );
     })();
@@ -2767,7 +2770,7 @@ export class LocalDatabase {
       sales: this.db.prepare("SELECT id, reference, client_id, sold_at, total_amount, payment_method, cycle_id, NULL as user_id, amount_paid, due_date FROM sales ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       debtPayments: this.db.prepare("SELECT id, sale_id, amount, paid_at, payment_method, note, NULL as user_id FROM debt_payments ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       saleCancellations: this.db.prepare("SELECT id, sale_id, reason, cancelled_at, cancelled_by FROM sale_cancellations ORDER BY id ASC").all() as Array<Record<string, unknown>>,
-      purchaseOrders: this.db.prepare("SELECT id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, NULL as user_id FROM purchase_orders ORDER BY id ASC").all() as Array<Record<string, unknown>>,
+      purchaseOrders: this.db.prepare("SELECT id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, quote_usd_rate, NULL as user_id FROM purchase_orders ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       purchaseOrderItems: this.db.prepare("SELECT id, order_id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, note, quoted_price, quoted_lot_price, quoted_lot_size FROM purchase_order_items ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       purchaseOrderFiles: this.db.prepare("SELECT id, order_id, file_name, mime_type, size_bytes, storage_path, added_at, NULL as user_id FROM purchase_order_files ORDER BY id ASC").all() as Array<Record<string, unknown>>,
       clientDocumentProfiles: this.db.prepare("SELECT id, client_key, client_name, rccm, id_nat, impot, phone, updated_at FROM client_document_profiles ORDER BY id ASC").all() as Array<Record<string, unknown>>,
@@ -2879,8 +2882,8 @@ export class LocalDatabase {
         VALUES (@id, @sale_id, @reason, @cancelled_at, @cancelled_by)
       `);
       const insertPurchaseOrders = this.db.prepare(`
-        INSERT INTO purchase_orders (id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, user_id)
-        VALUES (@id, @reference, @supplier, @status, @note, @created_at, @sent_at, @received_at, @receipts_count, @quoted_at, @quote_note, @user_id)
+        INSERT INTO purchase_orders (id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, quote_usd_rate, user_id)
+        VALUES (@id, @reference, @supplier, @status, @note, @created_at, @sent_at, @received_at, @receipts_count, @quoted_at, @quote_note, @quote_usd_rate, @user_id)
       `);
       const insertClientDocumentProfiles = this.db.prepare(`
         INSERT INTO client_document_profiles (id, client_key, client_name, rccm, id_nat, impot, phone, updated_at)

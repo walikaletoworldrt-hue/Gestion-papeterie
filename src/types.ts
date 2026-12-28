@@ -388,6 +388,8 @@ export type PurchaseOrder = {
   /** Day (YYYY-MM-DD) the supplier's prices were received. Null = no price yet. */
   quotedAt: string | null;
   quoteNote: string;
+  /** Francs for 1 $ when the prices were given in dollars. Null = given in francs. The prices themselves are always kept in francs. */
+  quoteUsdRate: number | null;
   items: PurchaseOrderItem[];
   files: PurchaseOrderFile[];
 };
@@ -396,6 +398,8 @@ export type PurchaseOrderQuoteDraft = {
   orderId: number;
   quotedAt: string;
   note: string;
+  /** Set when the prices below are in dollars: francs for 1 $. */
+  usdRate?: number | null;
   /** Price of lotSize stock units (1 = the piece; left out = one ordered unit); null = no price for this article. */
   prices: Array<{ itemId: number; price: number | null; lotSize?: number }>;
 };

@@ -14,6 +14,7 @@ import type {
   PurchaseOrderReceiptDraft,
   PurchaseOrderStatus,
 } from "../types";
+import { formatMoney, normalizeRate } from "./currency";
 import { COMPANY_ID_NAT, COMPANY_NAME, COMPANY_RCCM } from "./company";
 import { DOCUMENT_MARKS_CSS, documentMarksHtml, NO_DOCUMENT_MARKS } from "./document-marks";
 
@@ -181,7 +182,11 @@ export type CheckedQuote = {
   note: string;
   prices: Array<{ item: PurchaseOrderItem } & QuotedPrice>;
   pricedCount: number;
+  /** In francs. */
   total: number;
+  /** Francs for 1 $ when the prices were given in dollars. */
+  usdRate: number | null;
+  totalUsd: number | null;
 };
 
 /** Checks the prices typed for an order. Lines left out of the draft keep their price. */
@@ -189,6 +194,7 @@ export function validatePurchaseOrderQuote(order: PurchaseOrder, draft: Purchase
   assertOrderAcceptsQuote(order);
   const itemsById = new Map(order.items.map((item) => [item.id, item]));
   const typed = new Map<number, QuotedPrice>();
+  const typedRate = draft.usdRate === null || draft.usdRate === undefined ? null : checkedOrderRate(draft.usdRate);
 
   (draft.prices ?? []).forEach((line) => {
     const item = itemsById.get(Number(line.itemId));
@@ -199,7 +205,8 @@ export function validatePurchaseOrderQuote(order: PurchaseOrder, draft: Purchase
       typed.set(item.id, NO_PRICE);
       return;
     }
-    const price = roundPrice(Number(line.price));
+    // Dollars are turned into francs here: stock, purchase prices and older versions only know francs.
+    const price = roundPrice(typedRate ? roundUsd(Number(line.price)) * typedRate : Number(line.price));
     if (!Number.isFinite(price) || price <= 0) {
       throw new Error(`${item.itemName} : le prix doit etre superieur a zero. Laissez la case vide si vous n'avez pas ce prix.`);
     }
@@ -226,12 +233,17 @@ export function validatePurchaseOrderQuote(order: PurchaseOrder, draft: Purchase
     throw new Error("Indiquez la date a laquelle vous avez recu les prix.");
   }
 
+  const usdRate = pricedCount > 0 ? typedRate : null;
+  const lines = prices.map(({ item, ...price }) => ({ ...item, ...price }));
+
   return {
     quotedAt: pricedCount > 0 ? quotedAt : null,
     note: String(draft.note ?? "").trim().slice(0, 500),
     prices,
     pricedCount,
-    total: roundPrice(prices.reduce((sum, { item, ...price }) => sum + quotedLineTotal({ ...item, ...price }), 0)),
+    total: roundPrice(lines.reduce((sum, line) => sum + quotedLineTotal(line), 0)),
+    usdRate,
+    totalUsd: usdRate ? roundPrice(lines.reduce((sum, line) => sum + quotedLineTotalUsd(line, usdRate), 0)) : null,
   };
 }
 
@@ -245,13 +257,49 @@ function roundPrice(value: number) {
   return Math.round(value * 100) / 100;
 }
 
+/** Four decimals: a piece may cost less than one cent. */
+function roundUsd(value: number) {
+  return Math.round(value * 10000) / 10000;
+}
+
+/** A rate under 100 FC is a typing mistake, and would lose the cents of the price kept in francs. */
+function checkedOrderRate(value: unknown) {
+  const rate = normalizeRate(value);
+  if (rate < 100) {
+    throw new Error("Le taux du dollar semble faux : indiquez combien de francs pour 1 $ (ex. : 2850).");
+  }
+  return rate;
+}
+
+/** The dollar price as typed, found back from the francs kept. */
+export function francsToGivenUsd(priceFc: number, rate: number) {
+  return roundUsd(priceFc / rate);
+}
+
+export function quotedLineTotalUsd(item: QuotedItem & Pick<PurchaseOrderItem, "quantity">, rate: number) {
+  const given = givenPrice(item);
+  return given ? roundPrice((francsToGivenUsd(given.price, rate) / given.size) * orderedUnits(item)) : 0;
+}
+
+/** "12,50 $"; up to 4 decimals for very small prices. */
+export function formatUsdPrice(value: number) {
+  return `${value.toLocaleString("fr-FR", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} $`;
+}
+
+/** "120,00 $ (342 000 FC)" or "342 000 FC". */
+export function quoteTotalText(quote: { total: number; totalUsd: number | null }) {
+  return quote.totalUsd === null ? formatPrice(quote.total) : `${formatMoney(quote.totalUsd, "USD")} (${formatPrice(quote.total)})`;
+}
+
 /** Total of the prices received. Articles without a price are not counted. */
-export function quoteSummary(order: Pick<PurchaseOrder, "items">) {
+export function quoteSummary(order: Pick<PurchaseOrder, "items" | "quoteUsdRate">) {
   const priced = order.items.filter((item) => item.quotedPrice !== null);
+  const rate = order.quoteUsdRate;
   return {
     pricedCount: priced.length,
     itemCount: order.items.length,
     total: roundPrice(priced.reduce((sum, item) => sum + quotedLineTotal(item), 0)),
+    totalUsd: rate ? roundPrice(priced.reduce((sum, item) => sum + quotedLineTotalUsd(item, rate), 0)) : null,
   };
 }
 
@@ -285,6 +333,9 @@ export type PriceHistoryEntry = {
   price: number;
   /** Price of one stock unit: comparable whatever the pack ordered. */
   unitPrice: number;
+  /** Same prices in dollars, when they were given in dollars. */
+  priceUsd: number | null;
+  unitPriceUsd: number | null;
   unit: string;
   /** Change in % of the unit price since the previous order of this article. Null for the first one. */
   change: number | null;
@@ -299,6 +350,7 @@ export function buildPriceHistory(orders: PurchaseOrder[]): PriceHistoryEntry[] 
       const given = givenPrice(item);
       if (!given) return;
       const articleKey = item.productId ? `p${item.productId}` : `n${item.itemName.toLowerCase()}`;
+      const priceUsd = order.quoteUsdRate ? francsToGivenUsd(given.price, order.quoteUsdRate) : null;
       const entry: PriceHistoryEntry = {
         key: `${order.id}-${item.id}`,
         articleKey,
@@ -310,6 +362,8 @@ export function buildPriceHistory(orders: PurchaseOrder[]): PriceHistoryEntry[] 
         priceUnit: priceSizeLabel(item, given.size),
         price: given.price,
         unitPrice: given.price / given.size,
+        priceUsd,
+        unitPriceUsd: priceUsd === null ? null : priceUsd / given.size,
         unit: item.unit || "piece",
         change: null,
       };
@@ -323,7 +377,9 @@ export function buildPriceHistory(orders: PurchaseOrder[]): PriceHistoryEntry[] 
       sorted.forEach((entry, index) => {
         const previous = sorted[index + 1];
         if (previous && previous.unitPrice > 0) {
-          entry.change = Math.round(((entry.unitPrice - previous.unitPrice) / previous.unitPrice) * 1000) / 10;
+          // Two prices in dollars are compared in dollars: a new rate is not a new price.
+          const [now, before] = entry.unitPriceUsd !== null && previous.unitPriceUsd ? [entry.unitPriceUsd, previous.unitPriceUsd] : [entry.unitPrice, previous.unitPrice];
+          entry.change = Math.round(((now - before) / before) * 1000) / 10;
         }
       });
       return sorted;

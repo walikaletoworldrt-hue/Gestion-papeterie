@@ -1,17 +1,20 @@
 import { FormEvent, useMemo, useState } from "react";
+import { DOCUMENT_CURRENCY_LABELS, formatMoney, readSavedRate, saveRate } from "../lib/currency";
 import { prepareOrderFile } from "../lib/order-files";
 import {
   buildPriceHistory,
   formatOrderDate,
   formatOrderQuantity,
   formatPrice,
+  formatUsdPrice,
+  francsToGivenUsd,
   givenPrice,
   orderedUnits,
   orderedUnitSize,
   priceSizeLabel,
 } from "../lib/purchase-orders";
 import { repository } from "../lib/repository";
-import type { Product, PurchaseOrder, PurchaseOrderFile, PurchaseOrderItem } from "../types";
+import type { DocumentCurrency, Product, PurchaseOrder, PurchaseOrderFile, PurchaseOrderItem } from "../types";
 import { EmptyState, Modal } from "./ui";
 
 function localToday() {
@@ -51,12 +54,14 @@ export function OrderQuoteModal({
       order.items.map((item) => {
         const given = givenPrice(item);
         const size = given?.size ?? orderedUnitSize(item);
-        return [item.id, { price: given ? String(given.price) : "", size: String(size), otherLot: !knownSizes(item).some((entry) => entry.size === size) }];
+        return [item.id, { price: given ? String(order.quoteUsdRate ? francsToGivenUsd(given.price, order.quoteUsdRate) : given.price) : "", size: String(size), otherLot: !knownSizes(item).some((entry) => entry.size === size) }];
       })
     )
   );
   const [quotedAt, setQuotedAt] = useState(order.quotedAt ?? localToday());
   const [note, setNote] = useState(order.quoteNote);
+  const [currency, setCurrency] = useState<DocumentCurrency>(order.quoteUsdRate ? "USD" : "CDF");
+  const [rate, setRate] = useState(() => String(order.quoteUsdRate ?? readSavedRate() ?? ""));
   const [files, setFiles] = useState<File[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -94,6 +99,10 @@ export function OrderQuoteModal({
   }
 
   const total = order.items.reduce((sum, item) => sum + lineAmount(item), 0);
+  const inDollars = currency === "USD";
+  const usdRate = inDollars && Number(rate) > 0 ? Number(rate) : null;
+  const showAmount = (value: number) => (inDollars ? formatMoney(value, "USD") : formatPrice(value));
+  const moneyChanged = inDollars ? Number(rate) !== order.quoteUsdRate : order.quoteUsdRate !== null;
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -106,12 +115,13 @@ export function OrderQuoteModal({
     }
     setBusy(true);
     try {
-      if (hasPrices || hadPrices || note.trim() !== order.quoteNote) {
+      if (hasPrices || hadPrices || note.trim() !== order.quoteNote || (moneyChanged && order.quoteUsdRate !== null)) {
         onOrdersChange(
           await repository.savePurchaseOrderQuote({
             orderId: order.id,
             quotedAt,
             note,
+            usdRate: inDollars ? Number(rate) : null,
             prices: order.items.map((item) => ({
               itemId: item.id,
               price: lines[item.id].price.trim() === "" ? null : Number(lines[item.id].price),
@@ -119,6 +129,7 @@ export function OrderQuoteModal({
             })),
           })
         );
+        if (inDollars && hasPrices) saveRate(Number(rate));
       }
       for (const file of files) {
         onOrdersChange(await repository.addPurchaseOrderFile({ orderId: order.id, ...(await prepareOrderFile(file)) }));
@@ -151,13 +162,36 @@ export function OrderQuoteModal({
             <input value={note} onChange={(event) => setNote(event.target.value)} placeholder="Ex. : prix valables 15 jours" maxLength={500} />
           </label>
         </div>
+        <div className="sales-form-row">
+          <label>
+            Prix donnes en
+            <select value={currency} onChange={(event) => setCurrency(event.target.value as DocumentCurrency)}>
+              {(Object.keys(DOCUMENT_CURRENCY_LABELS) as DocumentCurrency[]).map((value) => (
+                <option key={value} value={value}>
+                  {DOCUMENT_CURRENCY_LABELS[value]}
+                </option>
+              ))}
+            </select>
+          </label>
+          {inDollars ? (
+            <label>
+              Taux : combien de francs pour 1 $
+              <input type="number" min={100} step="any" value={rate} onChange={(event) => setRate(event.target.value)} placeholder="Ex. : 2850" required />
+            </label>
+          ) : (
+            <span />
+          )}
+        </div>
+        {moneyChanged && inDollars !== (order.quoteUsdRate !== null) && order.quotedAt ? (
+          <p className="orders-help">La monnaie a change : les chiffres deja ecrits ne sont pas convertis. Verifiez chaque prix.</p>
+        ) : null}
         <div className="table-wrap">
           <table className="orders-table">
             <thead>
               <tr>
                 <th>Article</th>
                 <th>Commande</th>
-                <th>Prix recu (FC)</th>
+                <th>Prix recu ({inDollars ? "$" : "FC"})</th>
                 <th>Prix donne par</th>
                 <th>Montant</th>
               </tr>
@@ -175,7 +209,7 @@ export function OrderQuoteModal({
                       <strong>{item.itemName}</strong>
                       {last ? (
                         <small className="orders-muted">
-                          Dernier prix : {formatPrice(last.unitPrice * size)} par {sizes.find((entry) => entry.size === size)?.label ?? `lot de ${size}`} chez {last.supplier}, le {formatOrderDate(last.date)}
+                          Dernier prix : {last.unitPriceUsd !== null ? formatUsdPrice(last.unitPriceUsd * size) : formatPrice(last.unitPrice * size)} par {sizes.find((entry) => entry.size === size)?.label ?? `lot de ${size}`} chez {last.supplier}, le {formatOrderDate(last.date)}
                         </small>
                       ) : null}
                     </td>
@@ -223,11 +257,11 @@ export function OrderQuoteModal({
                       </div>
                       {amount > 0 && size > 1 ? (
                         <small className="orders-muted">
-                          = {formatPrice(Number(line.price) / size)} par {item.unit || "piece"}
+                          = {inDollars ? formatUsdPrice(Number(line.price) / size) : formatPrice(Number(line.price) / size)} par {item.unit || "piece"}
                         </small>
                       ) : null}
                     </td>
-                    <td>{amount > 0 ? formatPrice(amount) : "-"}</td>
+                    <td>{amount > 0 ? showAmount(amount) : "-"}</td>
                   </tr>
                 );
               })}
@@ -235,7 +269,10 @@ export function OrderQuoteModal({
             <tfoot>
               <tr>
                 <th colSpan={4}>Total</th>
-                <th>{formatPrice(total)}</th>
+                <th>
+                  {showAmount(total)}
+                  {usdRate && total > 0 ? <small className="orders-muted">= {formatPrice(Math.round(total * usdRate * 100) / 100)}</small> : null}
+                </th>
               </tr>
             </tfoot>
           </table>
@@ -396,11 +433,11 @@ export function PriceHistoryPanel({ orders, onOpenOrder }: { orders: PurchaseOrd
                       <td>{formatOrderDate(entry.date)}</td>
                       <td>{entry.supplier}</td>
                       <td>
-                        {formatPrice(entry.price)}
+                        {entry.priceUsd !== null ? formatUsdPrice(entry.priceUsd) : formatPrice(entry.price)}
                         <small className="orders-muted">par {entry.priceUnit}</small>
                       </td>
                       <td>
-                        {formatPrice(entry.unitPrice)}
+                        {entry.unitPriceUsd !== null ? formatUsdPrice(entry.unitPriceUsd) : formatPrice(entry.unitPrice)}
                         <small className="orders-muted">par {entry.unit}</small>
                       </td>
                       <td>

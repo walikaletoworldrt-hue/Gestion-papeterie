@@ -53,7 +53,7 @@ import {
   assertOrderAcceptsQuote,
   buildOrderFileStoragePath,
   buildPurchaseOrderReference,
-  formatPrice,
+  quoteTotalText,
   keptQuotedPrice,
   validateOrderFile,
   validatePurchaseOrderQuote,
@@ -637,6 +637,7 @@ type SupabasePurchaseOrderRow = {
   receipts_count: number | null;
   quoted_at: string | null;
   quote_note: string | null;
+  quote_usd_rate: number | null;
   user?: { full_name: string | null } | Array<{ full_name: string | null }> | null;
   items?: SupabasePurchaseOrderItemRow[] | null;
   files?: Array<{
@@ -651,12 +652,12 @@ type SupabasePurchaseOrderRow = {
 };
 
 const SUPABASE_PURCHASE_ORDER_COLUMNS =
-  "id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, user:users(full_name), " +
+  "id, reference, supplier, status, note, created_at, sent_at, received_at, receipts_count, quoted_at, quote_note, quote_usd_rate, user:users(full_name), " +
   "files:purchase_order_files(id, file_name, mime_type, size_bytes, storage_path, added_at, user:users(full_name)), " +
   "items:purchase_order_items(id, product_id, item_name, unit, pack_label, pack_size, quantity, quantity_received, quoted_price, quoted_lot_price, quoted_lot_size, note, product:products(code))";
 
 const PURCHASE_ORDER_MIGRATION_HINT =
-  "Supabase n'est pas a jour pour les commandes : executez database/supabase-commandes-migration.sql, database/supabase-prix-commandes-migration.sql puis database/supabase-prix-par-lot-migration.sql dans Supabase > SQL Editor.";
+  "Supabase n'est pas a jour pour les commandes : executez database/supabase-commandes-migration.sql, database/supabase-prix-commandes-migration.sql, database/supabase-prix-par-lot-migration.sql puis database/supabase-commandes-dollars-migration.sql dans Supabase > SQL Editor.";
 
 function mapSupabasePurchaseOrder(row: SupabasePurchaseOrderRow): PurchaseOrder {
   return {
@@ -672,6 +673,7 @@ function mapSupabasePurchaseOrder(row: SupabasePurchaseOrderRow): PurchaseOrder 
     userName: relationFirst(row.user)?.full_name ?? "",
     quotedAt: row.quoted_at,
     quoteNote: row.quote_note ?? "",
+    quoteUsdRate: row.quote_usd_rate ? Number(row.quote_usd_rate) : null,
     files: [...(row.files ?? [])]
       .sort((left, right) => left.id - right.id)
       .map((file) => ({
@@ -4796,7 +4798,7 @@ export const repository = {
     }
     const orderResult = await client
       .from("purchase_orders")
-      .update({ quoted_at: quote.quotedAt, quote_note: quote.note || null })
+      .update({ quoted_at: quote.quotedAt, quote_note: quote.note || null, quote_usd_rate: quote.usdRate })
       .eq("id", order.id);
     ensureData(orderResult.data ?? [], orderResult.error);
 
@@ -4806,7 +4808,7 @@ export const repository = {
       target_id: order.id,
       details:
         quote.pricedCount > 0
-          ? `Prix du bon ${order.reference} (${order.supplier}) : ${quote.pricedCount}/${order.items.length} article(s), total ${formatPrice(quote.total)}`
+          ? `Prix du bon ${order.reference} (${order.supplier}) : ${quote.pricedCount}/${order.items.length} article(s), total ${quoteTotalText(quote)}`
           : `Prix retires du bon ${order.reference} (${order.supplier})`,
     });
 
