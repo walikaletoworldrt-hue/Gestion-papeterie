@@ -80,6 +80,19 @@ function formatNumber(value: number) {
   return Number.isInteger(value) ? String(value) : value.toLocaleString("fr-FR", { maximumFractionDigits: 2 });
 }
 
+/** Ways to order offered for every article, besides its own unit. */
+export const ORDER_PACK_LABELS = ["Rame", "Boite", "Paquet", "Carton", "Douzaine", "Lot"];
+
+/** Same article asked for the same way: two lines become one, and a price already received is kept. */
+function sameOrderedArticle(
+  left: Pick<PurchaseOrderItemDraft, "productId" | "itemName" | "unit" | "packSize">,
+  right: Pick<PurchaseOrderItemDraft, "productId" | "itemName" | "unit" | "packSize">
+) {
+  if ((left.packSize ?? null) !== (right.packSize ?? null)) return false;
+  if (left.productId || right.productId) return left.productId === right.productId;
+  return left.itemName.toLowerCase() === right.itemName.toLowerCase() && (left.unit || "piece").toLowerCase() === (right.unit || "piece").toLowerCase();
+}
+
 /** Checks an order typed by the user and merges lines asking for the same product the same way. */
 export function normalizePurchaseOrderDraft(draft: PurchaseOrderDraft, products: Array<Pick<Product, "id" | "name" | "unit">>): PurchaseOrderDraft {
   const supplier = String(draft.supplier ?? "").replace(/\s+/g, " ").trim();
@@ -107,23 +120,29 @@ export function normalizePurchaseOrderDraft(draft: PurchaseOrderDraft, products:
     if (!Number.isFinite(quantity) || quantity <= 0) {
       throw new Error(`Ligne ${index + 1} (${itemName}) : la quantite doit etre superieure a zero.`);
     }
-    const packSize = rawItem.packLabel && Number(rawItem.packSize) > 1 ? Math.round(Number(rawItem.packSize)) : null;
-    const packLabel = packSize ? String(rawItem.packLabel).trim() : null;
+    const typedLabel = String(rawItem.packLabel ?? "").replace(/\s+/g, " ").trim();
+    const typedSize = rawItem.packSize ? Number(rawItem.packSize) : null;
+    if (typedLabel.length > 40) {
+      throw new Error(`Ligne ${index + 1} (${itemName}) : le nom du lot est trop long (40 caracteres maximum).`);
+    }
+    // Without its content, a box of a known product could not be added to the stock at the reception.
+    if (typedLabel && (product || typedSize !== null) && (typedSize === null || !Number.isInteger(typedSize) || typedSize < 2 || typedSize > 1_000_000)) {
+      throw new Error(`Ligne ${index + 1} (${itemName}) : indiquez combien il y a de ${product?.unit || "piece"} dans 1 ${typedLabel} (nombre entier, au moins 2).`);
+    }
+    const packSize = typedLabel ? typedSize : null;
+    const packLabel = packSize ? typedLabel : null;
     const item: PurchaseOrderItemDraft = {
       productId,
       itemName,
-      unit: (product?.unit ?? String(rawItem.unit ?? "")).trim() || "piece",
+      // Article not in the catalogue, by the box, content unknown: the box is its unit.
+      unit: (product?.unit ?? (typedLabel && !packSize ? typedLabel : String(rawItem.unit ?? ""))).trim() || "piece",
       packLabel,
       packSize,
       quantity,
       note: String(rawItem.note ?? "").trim(),
     };
 
-    const same = merged.find(
-      (existing) =>
-        (productId ? existing.productId === productId : !existing.productId && existing.itemName.toLowerCase() === itemName.toLowerCase()) &&
-        existing.packSize === item.packSize
-    );
+    const same = merged.find((existing) => sameOrderedArticle(existing, item) && (existing.packLabel ?? "").toLowerCase() === (packLabel ?? "").toLowerCase());
     if (same) {
       same.quantity = roundQuantity(same.quantity + item.quantity);
       same.note = [same.note, item.note].filter(Boolean).join(" - ");
@@ -312,11 +331,7 @@ export function formatPrice(value: number) {
  * (same article, ordered by the same pack).
  */
 export function keptQuotedPrice(previous: PurchaseOrderItem[], item: PurchaseOrderItemDraft): QuotedPrice {
-  const same = previous.find(
-    (entry) =>
-      (item.productId ? entry.productId === item.productId : !entry.productId && entry.itemName.toLowerCase() === item.itemName.toLowerCase()) &&
-      (entry.packSize ?? null) === (item.packSize ?? null)
-  );
+  const same = previous.find((entry) => sameOrderedArticle(entry, item));
   return same ? { quotedPrice: same.quotedPrice, quotedLotPrice: same.quotedLotPrice, quotedLotSize: same.quotedLotSize } : NO_PRICE;
 }
 

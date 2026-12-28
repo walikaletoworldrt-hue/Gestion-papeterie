@@ -3180,6 +3180,19 @@ tbody td:first-child {
   margin-top: 0.4rem;
 }
 
+.orders-editor-table .orders-free-name,
+.orders-editor-table .orders-pack-input {
+  margin-top: 0.4rem;
+}
+
+.orders-pack-size {
+  display: grid;
+  gap: 0.25rem;
+  margin-top: 0.4rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
 .order-status {
   display: inline-flex;
   align-items: center;

@@ -11,6 +11,7 @@ import {
   francsToGivenUsd,
   givenPrice,
   OPEN_PURCHASE_ORDER_STATUSES,
+  ORDER_PACK_LABELS,
   orderedUnits,
   pendingUnitsByProduct,
   priceSizeLabel,
@@ -51,13 +52,18 @@ type Props = {
   askConfirmation: (request: ConfirmRequest) => void;
 };
 
-/** One line being typed in the order form. "pack" = ordered by the pack (ream, box...). */
+/**
+ * One line being typed in the order form. orderBy: "unit" = the unit of the stock, "pack" = the pack set on the
+ * product, "other" = a name typed by hand, otherwise one of ORDER_PACK_LABELS. packLabel/packSize describe the pack chosen.
+ */
 type EditorLine = {
   key: number;
   productId: number | null;
   itemName: string;
   unit: string;
-  mode: "unit" | "pack";
+  orderBy: string;
+  packLabel: string;
+  packSize: string;
   quantity: string;
   note: string;
 };
@@ -79,6 +85,8 @@ type ReceiptState = {
 type OrderFilter = "open" | "waiting" | "done" | "all";
 
 const NO_SUPPLIER = "Fournisseur a preciser";
+
+const BY_UNIT = { orderBy: "unit", packLabel: "", packSize: "" };
 
 let lineKey = 1;
 
@@ -223,14 +231,14 @@ export function PurchaseOrdersTab({
       productId: product.id,
       itemName: product.name,
       unit: product.unit,
-      mode: pack && preferPack ? "pack" : "unit",
+      ...(pack && preferPack ? { orderBy: "pack", packLabel: pack.label, packSize: String(pack.size) } : BY_UNIT),
       quantity: String(quantity),
       note: "",
     };
   }
 
   function emptyLine(): EditorLine {
-    return { key: lineKey++, productId: null, itemName: "", unit: "piece", mode: "unit", quantity: "1", note: "" };
+    return { key: lineKey++, productId: null, itemName: "", unit: "piece", ...BY_UNIT, quantity: "1", note: "" };
   }
 
   function openNewOrder(lines: EditorLine[] = [emptyLine()], supplier = "") {
@@ -250,8 +258,7 @@ export function PurchaseOrdersTab({
         key: lineKey++,
         productId: item.productId,
         itemName: item.itemName,
-        unit: item.unit,
-        mode: item.packLabel && item.packSize ? "pack" : "unit",
+        ...savedOrderBy(item),
         quantity: String(item.quantity),
         note: item.note,
       })),
@@ -308,14 +315,12 @@ export function PurchaseOrdersTab({
       supplier: state.supplier,
       note: state.note,
       items: state.lines.map((line) => {
-        const product = line.productId ? productsById.get(line.productId) : undefined;
-        const pack = line.mode === "pack" ? productPack(product) : null;
         return {
           productId: line.productId,
           itemName: line.itemName,
           unit: line.unit,
-          packLabel: pack?.label ?? null,
-          packSize: pack?.size ?? null,
+          packLabel: line.orderBy === "unit" ? null : line.packLabel,
+          packSize: line.orderBy === "unit" || line.packSize.trim() === "" ? null : Number(line.packSize),
           quantity: Number(line.quantity),
           note: line.note,
         };
@@ -329,9 +334,48 @@ export function PurchaseOrdersTab({
     );
   }
 
+  /** How a saved line was ordered, to show it again in the form. */
+  function savedOrderBy(item: PurchaseOrder["items"][number]) {
+    const pack = productPack(item.productId ? productsById.get(item.productId) : undefined);
+    const known = (label: string) => ORDER_PACK_LABELS.find((entry) => entry.toLowerCase() === label.toLowerCase());
+    if (item.packLabel && item.packSize) {
+      const orderBy = pack && pack.label === item.packLabel && pack.size === item.packSize ? "pack" : known(item.packLabel) ?? "other";
+      return { unit: item.unit, orderBy, packLabel: item.packLabel, packSize: String(item.packSize) };
+    }
+    // Not in the catalogue: "Rame" or "kg" was saved as the unit itself.
+    if (!item.productId && item.unit && item.unit !== "piece") {
+      return { unit: "piece", orderBy: known(item.unit) ?? "other", packLabel: item.unit, packSize: "" };
+    }
+    return { unit: item.unit, ...BY_UNIT };
+  }
+
+  /** Content of a pack: the one of the last order of this product by the same pack, to avoid typing it again. */
+  function usualPackSize(productId: number | null, label: string) {
+    if (label === "Douzaine") return "12";
+    if (!productId) return "";
+    const pack = productPack(productsById.get(productId));
+    if (pack && pack.label.toLowerCase() === label.toLowerCase()) return String(pack.size);
+    const last = orders.flatMap((order) => order.items).find((item) => item.productId === productId && item.packLabel?.toLowerCase() === label.toLowerCase());
+    return last?.packSize ? String(last.packSize) : "";
+  }
+
+  function changeOrderBy(line: EditorLine, orderBy: string) {
+    if (orderBy === "unit") {
+      updateLine(line.key, BY_UNIT);
+      return;
+    }
+    const pack = productPack(line.productId ? productsById.get(line.productId) : undefined);
+    if (orderBy === "pack" && pack) {
+      updateLine(line.key, { orderBy, packLabel: pack.label, packSize: String(pack.size) });
+      return;
+    }
+    const packLabel = orderBy === "other" ? "" : orderBy;
+    updateLine(line.key, { orderBy, packLabel, packSize: packLabel ? usualPackSize(line.productId, packLabel) : "" });
+  }
+
   function changeLineProduct(key: number, value: string) {
     if (value === "") {
-      updateLine(key, { productId: null, itemName: "", unit: "piece", mode: "unit" });
+      updateLine(key, { productId: null, itemName: "", unit: "piece", ...BY_UNIT });
       return;
     }
     const product = productsById.get(Number(value));
@@ -341,7 +385,7 @@ export function PurchaseOrdersTab({
       productId: product.id,
       itemName: product.name,
       unit: product.unit,
-      mode: suggestion.packSize ? "pack" : "unit",
+      ...(suggestion.packSize ? { orderBy: "pack", packLabel: suggestion.packLabel ?? "", packSize: String(suggestion.packSize) } : BY_UNIT),
       quantity: String(suggestion.quantity > 0 ? suggestion.quantity : 1),
     });
   }
@@ -1055,20 +1099,13 @@ export function PurchaseOrdersTab({
                             ))}
                           </select>
                           {!line.productId ? (
-                            <div className="orders-free-item">
-                              <input
-                                value={line.itemName}
-                                onChange={(event) => updateLine(line.key, { itemName: event.target.value })}
-                                placeholder="Nom de l'article"
-                                maxLength={120}
-                              />
-                              <input
-                                value={line.unit}
-                                onChange={(event) => updateLine(line.key, { unit: event.target.value })}
-                                placeholder="Unite"
-                                maxLength={30}
-                              />
-                            </div>
+                            <input
+                              className="orders-free-name"
+                              value={line.itemName}
+                              onChange={(event) => updateLine(line.key, { itemName: event.target.value })}
+                              placeholder="Nom de l'article"
+                              maxLength={120}
+                            />
                           ) : product ? (
                             <small className="orders-muted">
                               Stock {product.quantity} {product.unit} - seuil {product.alertThreshold}
@@ -1077,16 +1114,44 @@ export function PurchaseOrdersTab({
                           ) : null}
                         </td>
                         <td>
-                          {pack ? (
-                            <select value={line.mode} onChange={(event) => updateLine(line.key, { mode: event.target.value as EditorLine["mode"] })}>
+                          <select value={line.orderBy} onChange={(event) => changeOrderBy(line, event.target.value)} aria-label={`Commander ${line.itemName || "l'article"} par`}>
+                            <option value="unit">{line.unit || "piece"}</option>
+                            {pack ? (
                               <option value="pack">
                                 {pack.label} de {pack.size}
                               </option>
-                              <option value="unit">{line.unit || "Unite"}</option>
-                            </select>
-                          ) : (
-                            <span>{line.unit || "piece"}</span>
-                          )}
+                            ) : null}
+                            {ORDER_PACK_LABELS.filter((label) => label.toLowerCase() !== line.unit.toLowerCase()).map((label) => (
+                              <option key={label} value={label}>
+                                {pack && pack.label.toLowerCase() === label.toLowerCase() ? `${label} (autre contenu)` : label}
+                              </option>
+                            ))}
+                            <option value="other">Autre...</option>
+                          </select>
+                          {line.orderBy === "other" ? (
+                            <input
+                              className="orders-pack-input"
+                              value={line.packLabel}
+                              onChange={(event) => updateLine(line.key, { packLabel: event.target.value })}
+                              placeholder="Ex. : Sac, Rouleau"
+                              maxLength={40}
+                              required
+                              aria-label="Nom du lot"
+                            />
+                          ) : null}
+                          {line.orderBy !== "unit" && line.orderBy !== "pack" ? (
+                            <label className="orders-pack-size">
+                              Combien de {line.unit || "piece"} dans 1 {line.packLabel || "lot"} ?{line.productId ? "" : " (facultatif)"}
+                              <input
+                                type="number"
+                                min={2}
+                                step={1}
+                                value={line.packSize}
+                                onChange={(event) => updateLine(line.key, { packSize: event.target.value })}
+                                required={line.productId !== null}
+                              />
+                            </label>
+                          ) : null}
                         </td>
                         <td>
                           <input
@@ -1097,8 +1162,8 @@ export function PurchaseOrdersTab({
                             onChange={(event) => updateLine(line.key, { quantity: event.target.value })}
                             required
                           />
-                          {pack && line.mode === "pack" && Number(line.quantity) > 0 ? (
-                            <small className="orders-muted">= {orderedUnits({ quantity: Number(line.quantity), packSize: pack.size })} {line.unit}</small>
+                          {line.orderBy !== "unit" && Number(line.packSize) > 1 && Number(line.quantity) > 0 ? (
+                            <small className="orders-muted">= {orderedUnits({ quantity: Number(line.quantity), packSize: Number(line.packSize) })} {line.unit}</small>
                           ) : null}
                         </td>
                         <td>
